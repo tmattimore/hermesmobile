@@ -1025,12 +1025,14 @@ html, body {
   transform: translateX(-50%);
   background: var(--text);
   color: var(--bg);
-  padding: 9px 15px;
-  border-radius: 999px;
+  padding: 10px 16px;
+  border-radius: 14px;
   font-size: 13.5px;
+  line-height: 1.4;
   font-weight: 500;
   z-index: 80;
-  max-width: 90vw;
+  max-width: min(90vw, 420px);
   text-align: center;
   box-shadow: var(--shadow);
+  word-wrap: break-word;
 }
