@@ -531,21 +531,27 @@ async function resumeSession(storedId) {
   }
 }
 
+function extractMessageText(m) {
+  if (!m) return '';
+  if (typeof m.text === 'string' && m.text.trim()) return m.text;
+  if (typeof m.content === 'string') return m.content;
+  if (Array.isArray(m.content)) {
+    return m.content.filter((c) => c && c.type === 'text').map((c) => c.text || '').join('\n');
+  }
+  return '';
+}
+
 function renderHistory(messages) {
   const box = $('messages');
   box.innerHTML = '';
-  const visible = messages.filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content);
+  const visible = (messages || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && extractMessageText(m).trim());
   if (visible.length === 0) {
     setHomeMode(true);
     return;
   }
   setHomeMode(false);
   for (const m of visible) {
-    const text = typeof m.content === 'string'
-      ? m.content
-      : Array.isArray(m.content)
-        ? m.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n')
-        : '';
+    const text = extractMessageText(m);
     if (!text.trim()) continue;
     appendMessage(m.role, text, { model: m.model || '' });
   }
