@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Hermes" />
+  <meta name="theme-color" content="#FAF8F5" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#1A1917" media="(prefers-color-scheme: dark)" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>Hermes Mobile</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app home-mode">
+    <!-- Top bar -->
+    <header class="topbar">
+      <button id="btn-drawer" class="icon-btn" aria-label="Projects & chats" title="Projects & chats">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M4 6h16M4 12h16M4 18h10"/>
+        </svg>
+      </button>
+
+      <div class="topbar-center">
+        <button id="btn-project-pill" class="project-pill" title="Switch project">
+          <span class="status-dot" id="conn-dot"></span>
+          <span id="active-project-name" class="project-pill-name">Projects</span>
+        </button>
+        <button id="btn-model-pill" class="model-pill" title="Switch model mid-session">
+          <span id="active-model-label">Loading…</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-voice-mode" class="icon-btn" aria-label="Toggle Hermes Voice read-aloud" title="Hermes Voice (read replies aloud)">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M11 5L6 9H2v6h4l5 4V5z"/>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+          </svg>
+        </button>
+        <button id="btn-mcp" class="icon-btn" aria-label="Connections & MCPs" title="Connections & MCPs">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22v-5"/>
+            <path d="M9 8V2M15 8V2"/>
+            <path d="M18 8v5a6 6 0 0 1-12 0V8z"/>
+          </svg>
+        </button>
+        <button id="btn-new-chat" class="icon-btn" aria-label="New chat" title="New chat in current project">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Chat stream -->
+    <main id="chat-scroll" class="chat-scroll">
+      <div id="empty-state" class="empty-state">
+        <div class="home-section-label">Projects</div>
+        <div id="quick-projects" class="quick-projects"></div>
+        <div class="home-sessions-wrap">
+          <div id="home-sessions-label" class="home-section-label">Recent sessions</div>
+          <div id="home-project-sessions" class="home-project-sessions"></div>
+        </div>
+      </div>
+      <div id="messages" class="messages"></div>
+    </main>
+
+    <!-- Pending approval / clarify banner -->
+    <div id="action-banner" class="action-banner hidden"></div>
+
+    <!-- Composer -->
+    <footer class="composer-wrap">
+      <div id="home-greeting" class="home-greeting">
+        <h1 id="empty-title" class="empty-title">Hermes</h1>
+        <p id="empty-subtitle" class="empty-subtitle">Connected to your Hermes host</p>
+      </div>
+      <div id="recording-bar" class="recording-bar hidden">
+        <span class="rec-dot"></span>
+        <span id="rec-label">Listening…</span>
+        <button id="btn-rec-cancel" class="rec-cancel">Cancel</button>
+        <button id="btn-rec-stop" class="rec-stop">Send</button>
+      </div>
+
+      <div id="attach-tray" class="attach-tray hidden"></div>
+
+      <div class="composer">
+        <input id="file-input" type="file" multiple accept="image/*,.pdf,.txt,.md,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.css,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip" class="hidden" />
+        <button id="btn-attach" class="mic-btn" aria-label="Attach photos or files" title="Attach photos or files">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+          </svg>
+        </button>
+        <button id="btn-mic" class="mic-btn" aria-label="Voice input" title="Tap to dictate (Hermes STT)">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="2" width="6" height="12" rx="3"/>
+            <path d="M5 10a7 7 0 0 0 14 0"/>
+            <path d="M12 19v3M8 22h8"/>
+          </svg>
+        </button>
+        <textarea id="prompt-input" rows="1" placeholder="Message Hermes…" autocomplete="off" autocorrect="on" autocapitalize="sentences"></textarea>
+        <button id="btn-stop" class="send-btn stop hidden" aria-label="Stop" title="Interrupt turn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+        </button>
+        <button id="btn-send" class="send-btn" aria-label="Send" disabled>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 19V5M5 12l7-7 7 7"/>
+          </svg>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Left Drawer: Projects (/20-areas/) & Recent Sessions -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="drawer" class="drawer hidden" aria-label="Projects and sessions">
+    <div class="drawer-header">
+      <div class="drawer-brand">
+        <span class="brand-mark">H</span>
+        <div>
+          <div class="brand-title">Hermes Mobile</div>
+          <div id="drawer-status" class="brand-sub">Connecting…</div>
+        </div>
+      </div>
+      <button id="btn-drawer-close" class="icon-btn" aria-label="Close">✕</button>
+    </div>
+
+    <div class="drawer-section">
+      <div class="drawer-section-title">Projects</div>
+      <div id="project-list" class="project-list"></div>
+    </div>
+
+    <div class="drawer-section drawer-sessions">
+      <div class="drawer-section-title">Recent Sessions</div>
+      <div id="session-list" class="session-list"></div>
+    </div>
+  </aside>
+
+  <!-- Bottom Sheet: Model Picker -->
+  <div id="sheet-backdrop" class="backdrop hidden"></div>
+  <section id="model-sheet" class="sheet hidden" aria-label="Choose model">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <h2>Switch Model</h2>
+      <div class="sheet-header-right">
+        <button id="btn-refresh-models" class="text-btn">Refresh</button>
+        <button class="icon-btn sheet-close" data-close="model-sheet">✕</button>
+      </div>
+    </div>
+    <div class="sheet-search-wrap">
+      <input id="model-search" type="search" placeholder="Search providers or models…" autocomplete="off" />
+    </div>
+    <div id="provider-tabs" class="provider-tabs"></div>
+    <div id="model-list" class="model-list"></div>
+  </section>
+
+  <!-- Bottom Sheet: MCP & Connections Repair -->
+  <section id="mcp-sheet" class="sheet hidden" aria-label="Connections and MCPs">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <h2>MCPs &amp; Connections</h2>
+      <div class="sheet-header-right">
+        <button id="btn-refresh-mcp" class="text-btn">Refresh</button>
+        <button class="icon-btn sheet-close" data-close="mcp-sheet">✕</button>
+      </div>
+    </div>
+    <div class="mcp-body">
+      <p class="mcp-hint">Test, toggle, or re-authorize your configured MCP servers directly from your phone. OAuth opens in Safari and finishes automatically.</p>
+      <div id="mcp-list" class="mcp-list"></div>
+      <div class="mcp-divider"></div>
+      <div class="mcp-subhead">Voice &amp; Audio</div>
+      <div id="voice-status-card" class="mcp-card">
+        <div class="mcp-card-top">
+          <div>
+            <div class="mcp-name">Hermes Voice (STT &amp; TTS)</div>
+            <div id="voice-status-detail" class="mcp-meta">Checking…</div>
+          </div>
+          <button id="btn-test-tts" class="pill-btn">Test Voice</button>
+        </div>
+      </div>
+      <div class="mcp-divider"></div>
+      <div class="mcp-subhead">Shake to Give Feedback</div>
+      <div class="mcp-card">
+        <div class="mcp-card-top">
+          <div>
+            <div class="mcp-name">Shake gesture (iOS)</div>
+            <div id="shake-status-detail" class="mcp-meta">Tap Enable once to allow shake detection on iPhone</div>
+          </div>
+          <button id="btn-enable-shake" class="pill-btn primary">Enable</button>
+        </div>
+        <div class="mcp-actions">
+          <button id="btn-open-feedback" class="pill-btn">Send Feedback Now</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Bottom Sheet: Shake / Quick Feedback -->
+  <section id="feedback-sheet" class="sheet hidden" aria-label="Send feedback">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <h2>Send App Feedback</h2>
+      <div class="sheet-header-right">
+        <button class="icon-btn sheet-close" data-close="feedback-sheet">✕</button>
+      </div>
+    </div>
+    <div class="feedback-body">
+      <p class="mcp-hint">Describe a bug or tweak for Hermes Mobile. It gets logged on your host and sent straight to your Hermes Mobile session.</p>
+      <textarea id="feedback-input" class="feedback-textarea" placeholder="What should we fix or add?"></textarea>
+      <div class="feedback-actions">
+        <button id="btn-feedback-cancel" class="pill-btn">Cancel</button>
+        <button id="btn-feedback-send" class="pill-btn primary">Send Feedback</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
