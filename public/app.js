@@ -27,18 +27,27 @@ const state = {
   currentModel: 'grok-4-6',
 
   streaming: false,
+  streamSessionId: null,
   streamTurnId: null,
   streamMsgEl: null,
   streamBuffer: '',
   streamTools: new Map(),
+  streamRenderRaf: null,
+  resumeReqSeq: 0,
+  serverRequests: [],
 
   voiceReadAloud: localStorage.getItem('hm_voice_read_aloud') === '1',
   audioPlayer: null,
+  audioReqSeq: 0,
   mediaRecorder: null,
+  mediaStarting: false,
   mediaChunks: [],
   recordingCancelled: false,
+  blobUrls: new Set(),
 
   mcpServers: [],
+  reconnectAttempts: 0,
+  reconnectTimer: null,
 };
 
 // ── Toast & Helpers ───────────────────────────────────────────────────
@@ -71,13 +80,21 @@ function renderMarkdown(raw) {
 
   text = escapeHtml(text);
 
+  // Extract markdown links before inline emphasis so URLs containing * or _ aren't mangled
+  const links = [];
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => {
+    const idx = links.length;
+    links.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\u0000LINK${idx}\u0000`;
+  });
+
   // Inline code
   text = text.replace(/`([^`\n]+)`/g, '<code>$1</code>');
   // Bold & italic
   text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-  // Links
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  // Restore links
+  text = text.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => links[Number(idx)] || '');
 
   // Line-by-line block formatting
   const lines = text.split('\n');
@@ -125,13 +142,79 @@ function renderMarkdown(raw) {
   return out.join('\n').replace(/\u0000BLOCK(\d+)\u0000/g, (_, idx) => blocks[Number(idx)] || '');
 }
 
-function scrollChatToBottom() {
+function isNearBottom(threshold = 90) {
   const sc = $('chat-scroll');
-  sc.scrollTop = sc.scrollHeight;
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight <= threshold;
+}
+
+function scrollChatToBottom(force = false) {
+  const sc = $('chat-scroll');
+  if (force || isNearBottom()) {
+    sc.scrollTop = sc.scrollHeight;
+  }
+}
+
+function revokeAllBlobUrls() {
+  for (const url of state.blobUrls) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  state.blobUrls.clear();
+}
+
+function resetStream(reason = '') {
+  if (state.streamRenderRaf) {
+    cancelAnimationFrame(state.streamRenderRaf);
+    state.streamRenderRaf = null;
+  }
+  if (state.streamMsgEl) {
+    state.streamMsgEl.querySelector('.thinking-line')?.classList.add('hidden');
+    if (reason && !state.streamBuffer.trim()) {
+      const bubble = state.streamMsgEl.querySelector('.msg-bubble');
+      if (bubble) bubble.innerHTML = `<p style="color:var(--text-soft)">${escapeHtml(reason)}</p>`;
+    }
+  }
+  state.streaming = false;
+  state.streamSessionId = null;
+  state.streamMsgEl = null;
+  state.streamBuffer = '';
+  state.streamTools.clear();
+  updateSendButtons();
+}
+
+function clearServerRequests(sendDeny = false) {
+  const items = state.serverRequests.splice(0);
+  if (sendDeny) {
+    for (const item of items) {
+      try {
+        if (item.ws && item.ws.readyState === WebSocket.OPEN) {
+          item.ws.send(JSON.stringify({ jsonrpc: '2.0', id: item.msg.id, result: { choice: 'deny' } }));
+        }
+      } catch {}
+    }
+  }
+  $('action-banner')?.classList.add('hidden');
 }
 
 // ── JSON-RPC over WebSocket ───────────────────────────────────────────
+function scheduleReconnect() {
+  if (state.reconnectTimer) return;
+  const attempt = state.reconnectAttempts++;
+  const base = Math.min(15000, 1000 * Math.pow(1.6, attempt));
+  const jitter = Math.random() * 400;
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    connectWS();
+  }, base + jitter);
+}
+
 function connectWS() {
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${proto}//${location.host}/api/ws`;
   const ws = new WebSocket(url);
@@ -140,24 +223,38 @@ function connectWS() {
   setConnStatus('connecting');
 
   ws.addEventListener('open', async () => {
+    if (state.ws !== ws) return;
     state.connected = true;
+    state.reconnectAttempts = 0;
     setConnStatus('connected');
     try {
-      await Promise.all([loadStars(), loadProjects(), loadSessions(), loadModelOptions()]);
+      await Promise.all([loadStars(), loadProjects(), loadSessions(), loadModelOptions(false, true)]);
+      // Re-attach runtime session if we were viewing a stored session before disconnect
+      if (state.activeStoredId) {
+        try {
+          const res = await rpc('session.resume', { session_id: state.activeStoredId });
+          state.activeSessionId = res.session_id;
+        } catch {
+          state.activeSessionId = null;
+        }
+      }
     } catch (e) {
       console.error('init error', e);
+      showToast('Failed to load Hermes state: ' + e.message, 3500);
     }
   });
 
   ws.addEventListener('message', (ev) => {
+    if (state.ws !== ws) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
 
     if (msg.id !== undefined && state.pendingRpc.has(msg.id)) {
-      const { resolve, reject } = state.pendingRpc.get(msg.id);
+      const entry = state.pendingRpc.get(msg.id);
       state.pendingRpc.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-      else resolve(msg.result);
+      clearTimeout(entry.timer);
+      if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else entry.resolve(msg.result);
       return;
     }
 
@@ -165,20 +262,28 @@ function connectWS() {
       handleGatewayEvent(msg.params);
     } else if (msg.id !== undefined && msg.method) {
       // Server->client request (e.g. approval / clarify)
-      handleServerRequest(msg);
+      handleServerRequest(msg, ws);
     } else if (msg.method === 'proxy.error') {
       showToast('Hermes backend error: ' + (msg.params?.message || 'disconnected'), 4000);
     }
   });
 
   ws.addEventListener('close', () => {
+    if (state.ws !== ws) return;
+    state.ws = null;
     state.connected = false;
+    state.activeSessionId = null; // runtime sessions are bound to the socket
     setConnStatus('error');
-    for (const { reject } of state.pendingRpc.values()) {
-      reject(new Error('WebSocket closed'));
+    if (state.streaming) {
+      resetStream('Connection lost while streaming — reconnecting…');
+    }
+    clearServerRequests(false);
+    for (const entry of state.pendingRpc.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('WebSocket closed'));
     }
     state.pendingRpc.clear();
-    setTimeout(connectWS, 2500);
+    scheduleReconnect();
   });
 
   ws.addEventListener('error', () => {
@@ -186,21 +291,31 @@ function connectWS() {
   });
 }
 
-function rpc(method, params = {}) {
+function rpc(method, params = {}, timeoutMs = null) {
+  const defaultTimeout =
+    method === 'image.attach_bytes' || method === 'file.attach' ? 120000 :
+    method === 'prompt.submit' ? 60000 : 30000;
+  const ms = timeoutMs ?? defaultTimeout;
   return new Promise((resolve, reject) => {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       reject(new Error('Not connected to Hermes'));
       return;
     }
     const id = state.rpcId++;
-    state.pendingRpc.set(id, { resolve, reject });
-    state.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (state.pendingRpc.has(id)) {
         state.pendingRpc.delete(id);
         reject(new Error(`RPC timeout: ${method}`));
       }
-    }, 30000);
+    }, ms);
+    state.pendingRpc.set(id, { resolve, reject, timer });
+    try {
+      state.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    } catch (err) {
+      clearTimeout(timer);
+      state.pendingRpc.delete(id);
+      reject(err);
+    }
   });
 }
 
@@ -505,9 +620,28 @@ function renderSessionList() {
 
 async function resumeSession(storedId) {
   closeOverlays();
+  const reqSeq = ++state.resumeReqSeq;
+  if (state.streaming && state.activeSessionId && state.connected) {
+    rpc('session.interrupt', { session_id: state.activeSessionId }).catch(() => {});
+  }
+  resetStream();
+  clearServerRequests(true);
+  const prevSid = state.activeSessionId;
+  state.activeSessionId = null;
+  if (prevSid && state.connected) {
+    rpc('session.close', { session_id: prevSid }).catch(() => {});
+  }
+
   showToast('Opening session…');
   try {
     const res = await rpc('session.resume', { session_id: storedId });
+    if (reqSeq !== state.resumeReqSeq) {
+      // A newer resume superseded this one — close the orphaned runtime session
+      if (res?.session_id && state.connected) {
+        rpc('session.close', { session_id: res.session_id }).catch(() => {});
+      }
+      return;
+    }
     state.activeSessionId = res.session_id;
     state.activeStoredId = res.stored_session_id || storedId;
     state.sessionHasTurns = (res.messages || []).length > 0;
@@ -527,7 +661,9 @@ async function resumeSession(storedId) {
     renderHistory(res.messages || []);
     renderSessionList();
   } catch (e) {
-    showToast('Could not open session: ' + e.message, 3500);
+    if (reqSeq === state.resumeReqSeq) {
+      showToast('Could not open session: ' + e.message, 3500);
+    }
   }
 }
 
@@ -542,6 +678,7 @@ function extractMessageText(m) {
 }
 
 function renderHistory(messages) {
+  revokeAllBlobUrls();
   const box = $('messages');
   box.innerHTML = '';
   const visible = (messages || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && extractMessageText(m).trim());
@@ -555,21 +692,26 @@ function renderHistory(messages) {
     if (!text.trim()) continue;
     appendMessage(m.role, text, { model: m.model || '' });
   }
-  scrollChatToBottom();
+  scrollChatToBottom(true);
 }
 
 function startNewChat() {
+  state.resumeReqSeq++;
+  if (state.streaming && state.activeSessionId && state.connected) {
+    rpc('session.interrupt', { session_id: state.activeSessionId }).catch(() => {});
+  }
+  resetStream();
+  clearServerRequests(true);
   if (state.activeSessionId && state.connected) {
     rpc('session.close', { session_id: state.activeSessionId }).catch(() => {});
   }
   state.activeSessionId = null;
   state.activeStoredId = null;
   state.sessionHasTurns = false;
-  state.streaming = false;
   clearPendingAttachments();
+  revokeAllBlobUrls();
   $('messages').innerHTML = '';
   setHomeMode(true);
-  $('action-banner').classList.add('hidden');
   renderSessionList();
   renderProjectLists();
   if (state.activeProject) {
@@ -584,21 +726,26 @@ function normalizeProviderSlug(raw) {
   return String(raw).replace(/^custom:/, '');
 }
 
-async function loadModelOptions(refresh = false) {
+async function loadModelOptions(refresh = false, preserveActiveSessionModel = false) {
   const url = `/api/model/options${refresh ? '?refresh=true' : ''}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   state.providers = data.providers || [];
 
-  const savedModel = localStorage.getItem('hm_model');
-  const savedProv = localStorage.getItem('hm_provider');
-  if (savedModel && savedProv) {
-    state.currentModel = savedModel;
-    state.currentProvider = savedProv;
-  } else if (data.current_model) {
-    state.currentModel = data.current_model;
-    state.currentProvider = normalizeProviderSlug(data.current_provider || 'venice');
+  // Don't overwrite the model of an already-resumed session on reconnect
+  if (!(preserveActiveSessionModel && state.activeStoredId)) {
+    const savedModel = localStorage.getItem('hm_model');
+    const savedProv = localStorage.getItem('hm_provider');
+    const savedValid = savedModel && savedProv &&
+      state.providers.some((p) => p.slug === savedProv && (p.models || []).includes(savedModel));
+    if (savedValid) {
+      state.currentModel = savedModel;
+      state.currentProvider = savedProv;
+    } else if (data.current_model) {
+      state.currentModel = data.current_model;
+      state.currentProvider = normalizeProviderSlug(data.current_provider || 'venice');
+    }
   }
   updateModelPill();
   renderModelSheet();
@@ -672,12 +819,15 @@ function renderModelSheet() {
 }
 
 async function switchModel(providerSlug, modelName) {
-  state.currentProvider = providerSlug;
-  state.currentModel = modelName;
-  localStorage.setItem('hm_provider', providerSlug);
-  localStorage.setItem('hm_model', modelName);
-  updateModelPill();
   closeOverlays();
+
+  const applyModel = () => {
+    state.currentProvider = providerSlug;
+    state.currentModel = modelName;
+    localStorage.setItem('hm_provider', providerSlug);
+    localStorage.setItem('hm_model', modelName);
+    updateModelPill();
+  };
 
   if (state.activeSessionId && state.sessionHasTurns) {
     try {
@@ -687,6 +837,11 @@ async function switchModel(providerSlug, modelName) {
         value: `${modelName} --provider ${providerSlug} --session`,
       });
       if (res?.confirm_required) {
+        const msg = res.warning || res.message || `Switch to ${modelName}? This model may have higher cost.`;
+        if (!window.confirm(msg)) {
+          showToast('Model switch cancelled');
+          return;
+        }
         await rpc('config.set', {
           session_id: state.activeSessionId,
           key: 'model',
@@ -694,16 +849,17 @@ async function switchModel(providerSlug, modelName) {
           confirm_expensive_model: true,
         });
       }
+      applyModel();
       showToast(`Switched to ${modelName} (${providerDisplayName(providerSlug)})`);
     } catch (e) {
       showToast(`Model switch failed: ${e.message}`, 3500);
     }
   } else {
-    // If a lazy un-turned session exists, close it so session.create uses the new model/provider directly
     if (state.activeSessionId) {
       rpc('session.close', { session_id: state.activeSessionId }).catch(() => {});
       state.activeSessionId = null;
     }
+    applyModel();
     showToast(`Model: ${modelName} (${providerDisplayName(providerSlug)})`);
   }
 }
@@ -758,13 +914,14 @@ function renderAttachTray() {
 
 function addPendingFiles(fileList) {
   for (const file of Array.from(fileList || [])) {
-    if (file.size > 25 * 1024 * 1024) {
-      showToast(`${file.name} exceeds 25 MB limit`, 3200);
+    if (file.size > 15 * 1024 * 1024) {
+      showToast(`${file.name} exceeds 15 MB limit`, 3200);
       continue;
     }
     const isImage = (file.type || '').startsWith('image/') || /\.(png|jpe?g|gif|webp|heic|heif)$/i.test(file.name);
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const previewUrl = isImage ? URL.createObjectURL(file) : '';
+    if (previewUrl) state.blobUrls.add(previewUrl);
     state.pendingAttachments.push({
       id,
       file,
@@ -931,14 +1088,16 @@ async function sendPrompt(rawText) {
   const attachments = [...state.pendingAttachments];
   if ((!text && attachments.length === 0) || state.streaming) return;
 
+  // Unlock shared Audio element on user tap so iOS Safari allows auto-playback after message.complete
+  if (state.voiceReadAloud) unlockAudioPlayer();
+
   $('prompt-input').value = '';
   autoResizeInput();
-  // Keep preview URLs alive for the rendered user bubble, clear tray state
   state.pendingAttachments = [];
   renderAttachTray();
   updateSendButtons();
 
-  appendMessage('user', text, { attachments });
+  const userMsgEl = appendMessage('user', text, { attachments });
   state.streaming = true;
   state.streamBuffer = '';
   state.streamTools.clear();
@@ -946,10 +1105,12 @@ async function sendPrompt(rawText) {
   const thinkEl = state.streamMsgEl.querySelector('.thinking-line');
   thinkEl.textContent = attachments.length > 0 ? 'Uploading attachments…' : 'Thinking…';
   thinkEl.classList.remove('hidden');
+  scrollChatToBottom(true);
   updateSendButtons();
 
   try {
     const sid = await ensureSession();
+    state.streamSessionId = sid;
     let finalPrompt = text;
     if (attachments.length > 0) {
       const refs = await uploadAndAttachAll(sid, attachments);
@@ -964,15 +1125,46 @@ async function sendPrompt(rawText) {
     state.sessionHasTurns = true;
     await rpc('prompt.submit', { session_id: sid, text: finalPrompt });
   } catch (e) {
+    // Restore user's text and attachments on send failure so nothing is lost
+    if (text && !$('prompt-input').value.trim()) {
+      $('prompt-input').value = text;
+      autoResizeInput();
+    }
+    if (attachments.length > 0 && state.pendingAttachments.length === 0) {
+      state.pendingAttachments = attachments;
+      renderAttachTray();
+    }
+    userMsgEl?.remove();
     finishStreamError(e.message);
   }
+}
+
+let sessionsReloadTimer = null;
+function scheduleSessionsReload() {
+  if (sessionsReloadTimer) return;
+  sessionsReloadTimer = setTimeout(() => {
+    sessionsReloadTimer = null;
+    loadSessions().catch(() => {});
+  }, 600);
+}
+
+function scheduleStreamRender() {
+  if (state.streamRenderRaf) return;
+  state.streamRenderRaf = requestAnimationFrame(() => {
+    state.streamRenderRaf = null;
+    if (!state.streamMsgEl) return;
+    const bubble = state.streamMsgEl.querySelector('.msg-bubble');
+    if (bubble) bubble.innerHTML = renderMarkdown(state.streamBuffer);
+    state.streamMsgEl.dataset.rawText = state.streamBuffer;
+    scrollChatToBottom(false);
+  });
 }
 
 function handleGatewayEvent(ev) {
   const { type, session_id, payload } = ev;
 
   if (type === 'sessions.changed') {
-    loadSessions().catch(() => {});
+    scheduleSessionsReload();
     return;
   }
 
@@ -984,6 +1176,11 @@ function handleGatewayEvent(ev) {
     state.currentModel = payload.model;
     if (payload.provider) state.currentProvider = normalizeProviderSlug(payload.provider);
     updateModelPill();
+    return;
+  }
+
+  // Guard streaming events against stale/wrong session after session switch
+  if (session_id && state.streamSessionId && session_id !== state.streamSessionId) {
     return;
   }
 
@@ -1009,7 +1206,7 @@ function handleGatewayEvent(ev) {
     pill.innerHTML = `<span class="dot"></span><span>${escapeHtml(name)}${preview ? ' · ' + escapeHtml(preview) : ''}</span>`;
     strip.appendChild(pill);
     state.streamTools.set(tid, pill);
-    scrollChatToBottom();
+    scrollChatToBottom(false);
     return;
   }
 
@@ -1026,14 +1223,15 @@ function handleGatewayEvent(ev) {
     const thinkEl = state.streamMsgEl.querySelector('.thinking-line');
     thinkEl.classList.add('hidden');
     state.streamBuffer += payload?.text || '';
-    const bubble = state.streamMsgEl.querySelector('.msg-bubble');
-    bubble.innerHTML = renderMarkdown(state.streamBuffer);
-    state.streamMsgEl.dataset.rawText = state.streamBuffer;
-    scrollChatToBottom();
+    scheduleStreamRender();
     return;
   }
 
   if (type === 'message.complete' && state.streamMsgEl) {
+    if (state.streamRenderRaf) {
+      cancelAnimationFrame(state.streamRenderRaf);
+      state.streamRenderRaf = null;
+    }
     const finalText = payload?.text || state.streamBuffer || '';
     const bubble = state.streamMsgEl.querySelector('.msg-bubble');
     bubble.innerHTML = renderMarkdown(finalText);
@@ -1043,9 +1241,10 @@ function handleGatewayEvent(ev) {
     state.streamMsgEl.querySelector('.msg-model-label').textContent = usedModel;
 
     state.streaming = false;
+    state.streamSessionId = null;
     state.streamMsgEl = null;
     updateSendButtons();
-    scrollChatToBottom();
+    scrollChatToBottom(false);
 
     if (state.voiceReadAloud && finalText.trim()) {
       speakText(finalText);
@@ -1059,6 +1258,10 @@ function handleGatewayEvent(ev) {
 }
 
 function finishStreamError(errText) {
+  if (state.streamRenderRaf) {
+    cancelAnimationFrame(state.streamRenderRaf);
+    state.streamRenderRaf = null;
+  }
   if (state.streamMsgEl) {
     state.streamMsgEl.querySelector('.thinking-line')?.classList.add('hidden');
     const bubble = state.streamMsgEl.querySelector('.msg-bubble');
@@ -1067,40 +1270,73 @@ function finishStreamError(errText) {
     showToast('Error: ' + errText, 4000);
   }
   state.streaming = false;
+  state.streamSessionId = null;
   state.streamMsgEl = null;
   updateSendButtons();
 }
 
-function handleServerRequest(msg) {
-  // Handle approval requests from Hermes gateway
+function renderNextServerRequest() {
   const banner = $('action-banner');
-  const method = msg.method || '';
-  const p = msg.params || {};
-  if (method.includes('approval')) {
-    banner.innerHTML = `
-      <div class="action-title">Approval Needed</div>
-      <div class="action-body">${escapeHtml(p.command || p.description || JSON.stringify(p))}</div>
-      <div class="action-buttons">
-        <button class="pill-btn primary" id="act-allow">Allow Once</button>
-        <button class="pill-btn" id="act-session">Allow Session</button>
-        <button class="pill-btn" id="act-deny">Deny</button>
-      </div>
-    `;
-    banner.classList.remove('hidden');
-    const respond = (choice) => {
-      banner.classList.add('hidden');
-      state.ws?.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { choice } }));
-    };
-    $('act-allow').onclick = () => respond('once');
-    $('act-session').onclick = () => respond('session');
-    $('act-deny').onclick = () => respond('deny');
+  const next = state.serverRequests[0];
+  if (!next) {
+    banner.classList.add('hidden');
+    return;
   }
+  const { msg, ws } = next;
+  const p = msg.params || {};
+  const queueNote = state.serverRequests.length > 1 ? ` (${state.serverRequests.length} pending)` : '';
+  banner.innerHTML = `
+    <div class="action-title">Approval Needed${queueNote}</div>
+    <div class="action-body">${escapeHtml(p.command || p.description || JSON.stringify(p))}</div>
+    <div class="action-buttons">
+      <button class="pill-btn primary" id="act-allow">Allow Once</button>
+      <button class="pill-btn" id="act-session">Allow Session</button>
+      <button class="pill-btn" id="act-deny">Deny</button>
+    </div>
+  `;
+  banner.classList.remove('hidden');
+  const respond = (choice) => {
+    state.serverRequests.shift();
+    try {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { choice } }));
+      }
+    } catch {}
+    renderNextServerRequest();
+  };
+  $('act-allow').onclick = () => respond('once');
+  $('act-session').onclick = () => respond('session');
+  $('act-deny').onclick = () => respond('deny');
+}
+
+function handleServerRequest(msg, ws) {
+  const method = msg.method || '';
+  if (method.includes('approval')) {
+    state.serverRequests.push({ msg, ws });
+    if (state.serverRequests.length === 1) {
+      renderNextServerRequest();
+    } else {
+      renderNextServerRequest();
+    }
+    return;
+  }
+  // Never leave unhandled server->client requests hanging the agent
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32601, message: `Method not supported on mobile client: ${method}` },
+      }));
+    }
+  } catch {}
 }
 
 async function interruptTurn() {
-  if (!state.activeSessionId) return;
+  const sid = state.streamSessionId || state.activeSessionId;
+  if (!sid) return;
   try {
-    await rpc('session.interrupt', { session_id: state.activeSessionId });
+    await rpc('session.interrupt', { session_id: sid });
     showToast('Interrupted');
   } catch (e) {
     showToast('Interrupt failed: ' + e.message);
@@ -1108,13 +1344,36 @@ async function interruptTurn() {
 }
 
 // ── Voice: Hermes STT (/api/audio/transcribe) + TTS (/api/audio/speak) ─
+// Shared audio element unlocked on user gesture so iOS Safari allows TTS playback after streaming
+const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+function getAudioPlayer() {
+  if (!state.audioPlayer) {
+    state.audioPlayer = new Audio();
+    state.audioPlayer.playsInline = true;
+  }
+  return state.audioPlayer;
+}
+function unlockAudioPlayer() {
+  try {
+    const a = getAudioPlayer();
+    if (!a.src || a.paused) {
+      a.src = SILENT_WAV;
+      a.play().then(() => { a.pause(); a.currentTime = 0; }).catch(() => {});
+    }
+  } catch {}
+}
+
 async function startRecording() {
+  if (state.mediaStarting) return;
   if (!navigator.mediaDevices?.getUserMedia) {
     showToast('Microphone requires HTTPS (Tailscale Serve)');
     return;
   }
+  state.mediaStarting = true;
+  let stream = null;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (state.voiceReadAloud) unlockAudioPlayer();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const preferredTypes = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
     const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
     const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
@@ -1128,6 +1387,7 @@ async function startRecording() {
 
     recorder.onstop = async () => {
       stream.getTracks().forEach((t) => t.stop());
+      state.mediaRecorder = null;
       $('recording-bar').classList.add('hidden');
       $('btn-mic').classList.remove('recording');
       if (state.recordingCancelled || state.mediaChunks.length === 0) return;
@@ -1141,7 +1401,11 @@ async function startRecording() {
     $('recording-bar').classList.remove('hidden');
     $('btn-mic').classList.add('recording');
   } catch (e) {
-    showToast('Mic permission denied or unavailable', 3000);
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    const reason = e?.name === 'NotAllowedError' ? 'Mic permission denied' : (e?.message || e?.name || 'Mic unavailable');
+    showToast(reason, 3200);
+  } finally {
+    state.mediaStarting = false;
   }
 }
 
@@ -1154,19 +1418,16 @@ function stopRecording(cancel = false) {
 
 async function transcribeBlob(blob) {
   showToast('Transcribing with Hermes STT…', 4000);
-  const dataUrl = await new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onloadend = () => resolve(fr.result);
-    fr.onerror = reject;
-    fr.readAsDataURL(blob);
-  });
   try {
+    const dataUrl = await fileToDataUrl(blob);
     const res = await fetch('/api/audio/transcribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ data_url: dataUrl, mime_type: blob.type || 'audio/mp4' }),
     });
-    const d = await res.json();
+    const text = await res.text();
+    let d = {};
+    try { d = JSON.parse(text); } catch { throw new Error(`HTTP ${res.status}`); }
     if (!res.ok || !d.transcript) {
       throw new Error(d.detail || d.error || 'No speech detected');
     }
@@ -1176,7 +1437,6 @@ async function transcribeBlob(blob) {
     updateSendButtons();
     showToast('Transcribed');
     if (state.voiceReadAloud) {
-      // In voice mode, auto-send immediately for hands-free flow
       sendPrompt();
     }
   } catch (e) {
@@ -1185,7 +1445,6 @@ async function transcribeBlob(blob) {
 }
 
 async function speakText(rawText) {
-  // Strip markdown syntax for cleaner speech
   const clean = String(rawText || '')
     .replace(/```[\s\S]*?```/g, ' code block omitted. ')
     .replace(/[`*_#>]/g, '')
@@ -1194,23 +1453,26 @@ async function speakText(rawText) {
     .slice(0, 2800);
   if (!clean) return;
 
+  const seq = ++state.audioReqSeq;
   try {
-    if (state.audioPlayer) {
-      state.audioPlayer.pause();
-      state.audioPlayer = null;
-    }
+    const audio = getAudioPlayer();
+    audio.pause();
     const res = await fetch('/api/audio/speak', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: clean }),
     });
-    const d = await res.json();
+    const text = await res.text();
+    let d = {};
+    try { d = JSON.parse(text); } catch { throw new Error(`HTTP ${res.status}`); }
+    if (seq !== state.audioReqSeq) return; // superseded by newer speakText call
     if (!res.ok || !d.data_url) throw new Error(d.detail || 'TTS failed');
-    const audio = new Audio(d.data_url);
-    state.audioPlayer = audio;
+    audio.src = d.data_url;
     await audio.play();
   } catch (e) {
-    showToast('Voice playback failed: ' + e.message, 3000);
+    if (seq === state.audioReqSeq) {
+      showToast('Voice playback failed: ' + e.message, 3000);
+    }
   }
 }
 
@@ -1296,9 +1558,15 @@ function renderMcpList() {
           if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
           const authUrl = d.authorization_url || d.auth_url || d.url;
           if (authUrl) {
+            let safeUrl = '';
+            try {
+              const parsed = new URL(authUrl);
+              if (parsed.protocol === 'https:' || parsed.protocol === 'http:') safeUrl = parsed.toString();
+            } catch {}
+            if (!safeUrl) throw new Error('Invalid OAuth URL returned by server');
             resEl.className = 'mcp-result ok';
-            resEl.innerHTML = `Opening OAuth… <a href="${escapeHtml(authUrl)}" target="_blank" rel="noopener">Tap here if Safari didn't open</a>`;
-            window.open(authUrl, '_blank', 'noopener');
+            resEl.innerHTML = `Opening OAuth… <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Tap here if Safari didn't open</a>`;
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
             if (d.flow_id) pollOAuthFlow(d.flow_id, resEl);
           } else {
             resEl.className = 'mcp-result ok';
@@ -1510,6 +1778,7 @@ function initUI() {
     state.voiceReadAloud = !state.voiceReadAloud;
     localStorage.setItem('hm_voice_read_aloud', state.voiceReadAloud ? '1' : '0');
     $('btn-voice-mode').classList.toggle('active', state.voiceReadAloud);
+    if (state.voiceReadAloud) unlockAudioPlayer();
     showToast(state.voiceReadAloud ? 'Hermes Voice ON (replies read aloud)' : 'Hermes Voice OFF');
   };
 
@@ -1518,11 +1787,34 @@ function initUI() {
   const input = $('prompt-input');
   input.addEventListener('input', () => { autoResizeInput(); updateSendButtons(); });
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 700) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth > 700) {
       e.preventDefault();
       sendPrompt();
     }
   });
+
+  // Reconnect immediately when returning to the PWA on iOS or regaining network
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
+      state.reconnectAttempts = 0;
+      connectWS();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      state.reconnectAttempts = 0;
+      connectWS();
+    }
+  });
+
+  // Keep layout height synced to iOS Safari visualViewport when keyboard opens/closes
+  if (window.visualViewport) {
+    const syncViewportHeight = () => {
+      document.documentElement.style.setProperty('--app-h', `${window.visualViewport.height}px`);
+    };
+    syncViewportHeight();
+    window.visualViewport.addEventListener('resize', syncViewportHeight);
+  }
 
   $('btn-send').onclick = () => sendPrompt();
   $('btn-stop').onclick = interruptTurn;

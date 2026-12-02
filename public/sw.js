@@ -1,11 +1,8 @@
-const CACHE = 'hermes-mobile-v1';
-self.addEventListener('install', (e) => {
+// Minimal service worker: required for PWA installability without intercepting
+// API, OAuth, or WebSocket traffic.
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(self.clients.claim());
-});
-self.addEventListener('fetch', (e) => {
-  // Always network-first so updates ship immediately and API/WS never stall
-  e.respondWith(fetch(e.request));
 });
