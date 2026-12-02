@@ -59,6 +59,13 @@ html, body {
 .app {
   display: flex;
   flex-direction: column;
+  /* Pin to the iOS visual viewport so the composer hugs the keyboard.
+     --vv-top tracks visualViewport.offsetTop (iOS scrolls the layout
+     viewport when the keyboard opens). */
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--vv-top, 0px);
   height: var(--app-h, 100dvh);
   max-width: 780px;
   margin: 0 auto;
@@ -447,6 +454,10 @@ html, body {
   background: var(--bg);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
+}
+/* Keyboard covers the home indicator — drop the safe-area gap */
+.app.kb-open:not(.home-mode) .composer-wrap {
+  padding-bottom: 8px;
 }
 
 .recording-bar {

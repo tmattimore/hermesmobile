@@ -1809,11 +1809,26 @@ function initUI() {
 
   // Keep layout height synced to iOS Safari visualViewport when keyboard opens/closes
   if (window.visualViewport) {
-    const syncViewportHeight = () => {
-      document.documentElement.style.setProperty('--app-h', `${window.visualViewport.height}px`);
+    const vv = window.visualViewport;
+    const rootStyle = document.documentElement.style;
+    let vvRaf = 0;
+    const syncViewport = () => {
+      vvRaf = 0;
+      rootStyle.setProperty('--app-h', `${Math.round(vv.height)}px`);
+      rootStyle.setProperty('--vv-top', `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      const kbOpen = window.innerHeight - vv.height > 120;
+      $('app').classList.toggle('kb-open', kbOpen);
+      // When the keyboard closes, undo any layout-viewport scroll iOS left behind
+      if (!kbOpen && (window.scrollY || document.documentElement.scrollTop)) window.scrollTo(0, 0);
     };
-    syncViewportHeight();
-    window.visualViewport.addEventListener('resize', syncViewportHeight);
+    const queueSync = () => { if (!vvRaf) vvRaf = requestAnimationFrame(syncViewport); };
+    syncViewport();
+    vv.addEventListener('resize', queueSync);
+    vv.addEventListener('scroll', queueSync);
+    window.addEventListener('orientationchange', () => setTimeout(syncViewport, 300));
+    // iOS animates the keyboard in; re-sync after it settles
+    document.addEventListener('focusin', () => { queueSync(); setTimeout(syncViewport, 350); });
+    document.addEventListener('focusout', () => setTimeout(syncViewport, 350));
   }
 
   $('btn-send').onclick = () => sendPrompt();
