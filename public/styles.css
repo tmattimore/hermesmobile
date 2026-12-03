@@ -764,6 +764,52 @@ html, body {
   min-height: 0;
 }
 .drawer-sessions { flex: 1; overflow: hidden; }
+/* One scroll container for Favorites → Folders → Chats */
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 12px;
+}
+.drawer-body .project-list,
+.drawer-body .session-list { max-height: none; overflow: visible; }
+
+/* Session rows: dot slot · title/meta · star */
+.sess-row { display: flex; align-items: center; gap: 6px; }
+.sess-row .nav-item-col { flex: 1; min-width: 0; cursor: pointer; }
+.sess-row .nav-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-row.unread .nav-item-title { font-weight: 650; color: var(--text); }
+.sess-dot-slot { width: 8px; flex-shrink: 0; display: flex; justify-content: center; }
+.sess-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  display: inline-block; flex-shrink: 0;
+}
+.sess-dot.unread { background: var(--accent); }
+.sess-dot.running {
+  background: transparent;
+  border: 1.5px solid var(--accent);
+  border-top-color: transparent;
+  animation: sess-spin 0.9s linear infinite;
+}
+@keyframes sess-spin { to { transform: rotate(360deg); } }
+.folder-badge {
+  min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 9px;
+  background: var(--accent); color: #fff;
+  font-size: 11px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Hamburger badge: completed sessions you haven't looked at */
+#btn-drawer { position: relative; }
+.menu-badge {
+  position: absolute; top: 6px; right: 5px;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg);
+}
 .drawer-section-title {
   font-size: 11px;
   font-weight: 700;

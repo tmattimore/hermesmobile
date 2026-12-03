@@ -362,6 +362,51 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Per-session "last looked at" watermarks (session last_active seconds) for unread dots.
+  // Hermes' native last_read_at only covers desktop-owned sessions, so mobile keeps its own.
+  if (urlPath === '/api/mobile/seen') {
+    if (req.method === 'GET') {
+      const st = readMobileState();
+      res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+      res.end(JSON.stringify({ seen: st.seen || {} }));
+      return;
+    }
+    if (req.method === 'POST') {
+      readJsonBody(req).then((body) => {
+        const updates = body && typeof body.seen === 'object' && body.seen ? body.seen : {};
+        const st = readMobileState();
+        st.seen = st.seen || {};
+        for (const [sid, ts] of Object.entries(updates)) {
+          const n = Number(ts);
+          if (!sid || !Number.isFinite(n)) continue;
+          st.seen[String(sid).slice(0, 120)] = Math.max(Number(st.seen[sid]) || 0, n);
+        }
+        // Keep the file bounded: drop the oldest watermarks past 600 entries.
+        const entries = Object.entries(st.seen);
+        if (entries.length > 600) {
+          entries.sort((a, b) => b[1] - a[1]);
+          st.seen = Object.fromEntries(entries.slice(0, 600));
+        }
+        try {
+          writeMobileState(st);
+        } catch (err) {
+          res.writeHead(500, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify({ error: 'Failed to persist seen state', detail: err.message }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+        res.end(JSON.stringify({ ok: true, seen: st.seen }));
+      }).catch((e) => {
+        res.writeHead(400, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+        res.end(JSON.stringify({ error: e.message }));
+      });
+      return;
+    }
+    res.writeHead(405, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+
   if (urlPath === '/api/mobile/feedback') {
     if (req.method !== 'POST') {
       res.writeHead(405, { 'content-type': 'application/json', ...SECURITY_HEADERS });

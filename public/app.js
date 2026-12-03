@@ -41,6 +41,8 @@ const state = {
   stopRequested: false,      // Stop pauses auto-drain of the queue
   steeredThisTurn: false,
   bgSessions: new Map(),     // runtime sid -> { storedId, closeTimer } — turns left running on the host
+  seen: {},                  // storedId -> last_active (s) when this phone last looked at it
+  favExtra: new Map(),       // favorited sessions that fell outside the recent listing
 
   voiceReadAloud: localStorage.getItem('hm_voice_read_aloud') === '1',
   audioPlayer: null,
@@ -234,7 +236,9 @@ function connectWS() {
     state.reconnectAttempts = 0;
     setConnStatus('connected');
     try {
-      await Promise.all([loadStars(), loadProjects(), loadSessions(), loadModelOptions(false, true)]);
+      await Promise.all([loadStars(), loadSeen(), loadProjects(), loadSessions(), loadModelOptions(false, true)]);
+      renderSessionList();
+      renderProjectLists();
       // Re-attach runtime session if we were viewing a stored session before disconnect.
       // The turn kept running on the host while we were away — repaint and follow it live.
       if (state.activeStoredId) {
@@ -402,6 +406,7 @@ async function loadProjectSessions(proj) {
   state.projectSessions.set(proj.id, rows);
   renderProjectLists();
   renderHomeProjectSessions();
+  updateMenuBadge();
   return rows;
 }
 
@@ -509,6 +514,19 @@ function renderProjectLists() {
     const group = document.createElement('div');
     group.className = 'project-group' + (isExpanded ? ' expanded' : '');
 
+    // Folder-level indicator: running / unread sessions inside this folder.
+    const inFolder = new Map();
+    for (const s of state.sessions) if (projectForSession(s)?.id === p.id) inFolder.set(s.id, s);
+    for (const s of state.projectSessions.get(p.id) || []) inFolder.set(s.id, s);
+    let folderUnread = 0, folderRunning = 0;
+    for (const s of inFolder.values()) {
+      if (isSessionRunning(s.id)) folderRunning++;
+      else if (isSessionUnread(s)) folderUnread++;
+    }
+    const folderBadge = folderUnread
+      ? `<span class="folder-badge" title="${folderUnread} with new responses">${folderUnread}</span>`
+      : (folderRunning ? '<span class="sess-dot running" title="Working"></span>' : '');
+
     const btn = document.createElement('button');
     btn.className = 'nav-item' + (isActive ? ' active' : '');
     btn.innerHTML = `
@@ -516,6 +534,7 @@ function renderProjectLists() {
         <div class="nav-item-title">${escapeHtml(p.name)}</div>
         <div class="nav-item-sub">${escapeHtml(shortPath(p.primary_path || ''))}</div>
       </div>
+      ${folderBadge}
       <span class="project-chevron">▸</span>
     `;
     btn.addEventListener('click', () => {
@@ -558,17 +577,7 @@ function renderProjectLists() {
           sub.appendChild(empty);
         } else {
           for (const s of rows.slice(0, 10)) {
-            const row = document.createElement('div');
-            row.className = 'project-session-row' + (state.activeStoredId === s.id ? ' active' : '');
-            const title = s.title || s.preview || s.id;
-            const starred = isStarred(s.id);
-            row.innerHTML = `
-              <span class="nav-item-title" style="flex:1;cursor:pointer">${escapeHtml(title)}</span>
-              <button class="star-btn${starred ? ' starred' : ''}" aria-label="${starred ? 'Unstar' : 'Star'}">${starred ? '★' : '☆'}</button>
-            `;
-            row.querySelector('.nav-item-title').addEventListener('click', () => resumeSession(s.id));
-            row.querySelector('.star-btn').addEventListener('click', (e) => toggleStar(s.id, e));
-            sub.appendChild(row);
+            sub.appendChild(sessionRowEl(s, 'project-session-row'));
           }
         }
       }
@@ -608,28 +617,187 @@ async function selectProject(proj, closeDrawer) {
 }
 
 async function loadSessions() {
-  const res = await rpc('session.list', { limit: 35 });
-  state.sessions = res.sessions || [];
+  // REST listing carries cwd + last_active (needed for folders and unread dots); RPC is the fallback.
+  try {
+    const r = await fetch('/api/sessions?limit=150');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    // Cron + one-shot runs are machine traffic, not chats (RPC session.list hid them too).
+    const HIDDEN_SOURCES = new Set(['cron', 'oneshot']);
+    state.sessions = (d.sessions || [])
+      .filter((s) => !s.hidden && !s.archived && (!HIDDEN_SOURCES.has(s.source) || isStarred(s.id)))
+      .slice(0, 60);
+  } catch {
+    const res = await rpc('session.list', { limit: 35 });
+    state.sessions = res.sessions || [];
+  }
+  await loadMissingFavorites();
+  // Looking at it right now counts as seen.
+  if (state.activeStoredId && document.visibilityState === 'visible') {
+    const cur = state.sessions.find((s) => s.id === state.activeStoredId);
+    if (cur) markSeen(cur.id, sessionLastActive(cur));
+  }
   renderSessionList();
+  renderProjectLists();
+  if (state.expandedProjectId) {
+    const p = state.projects.find((x) => x.id === state.expandedProjectId);
+    if (p) loadProjectSessions(p).catch(() => {});
+  }
+}
+
+// ── Unread / seen tracking ────────────────────────────────────────────
+async function loadSeen() {
+  try {
+    const r = await fetch('/api/mobile/seen');
+    if (r.ok) state.seen = (await r.json()).seen || {};
+  } catch {}
+}
+
+let seenFlushTimer = null;
+const seenPending = {};
+function markSeen(storedId, ts) {
+  if (!storedId) return;
+  const v = Number(ts) || Date.now() / 1000;
+  if ((state.seen[storedId] || 0) >= v) return;
+  state.seen[storedId] = v;
+  seenPending[storedId] = v;
+  clearTimeout(seenFlushTimer);
+  seenFlushTimer = setTimeout(() => {
+    const body = { seen: { ...seenPending } };
+    for (const k of Object.keys(seenPending)) delete seenPending[k];
+    fetch('/api/mobile/seen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).catch(() => {});
+  }, 400);
+}
+
+function sessionLastActive(s) {
+  return Number(s?.last_active || s?.started_at || 0);
+}
+
+function findSessionRow(id) {
+  let best = null;
+  for (const s of [state.sessions.find((x) => x.id === id), state.favExtra.get(id),
+    ...[...state.projectSessions.values()].map((rows) => rows.find((x) => x.id === id))]) {
+    if (s && (!best || sessionLastActive(s) > sessionLastActive(best))) best = s;
+  }
+  return best;
+}
+
+function isSessionRunning(storedId) {
+  if (storedId === state.activeStoredId && state.streaming) return true;
+  for (const bg of state.bgSessions.values()) if (bg.storedId === storedId && !bg.done) return true;
+  return false;
+}
+
+// Unread = new activity after the last time this phone looked at it. Only sessions you've opened
+// or started on mobile are tracked, so cron/Signal traffic doesn't light everything up.
+function isSessionUnread(s) {
+  if (!s || s.id === state.activeStoredId) return false;
+  const seen = state.seen[s.id];
+  if (seen == null) return false;
+  return sessionLastActive(s) > seen + 1;
+}
+
+function sessionDotHtml(s) {
+  if (isSessionRunning(s.id)) return '<span class="sess-dot running" title="Working"></span>';
+  if (isSessionUnread(s)) return '<span class="sess-dot unread" title="New responses"></span>';
+  return '';
+}
+
+function updateMenuBadge() {
+  // Merge every list we hold, keeping the freshest copy of each session.
+  const all = new Map();
+  const add = (s) => {
+    const prev = all.get(s.id);
+    if (!prev || sessionLastActive(s) > sessionLastActive(prev)) all.set(s.id, s);
+  };
+  state.sessions.forEach(add);
+  state.favExtra.forEach(add);
+  for (const rows of state.projectSessions.values()) rows.forEach(add);
+  let n = 0;
+  for (const s of all.values()) if (isSessionUnread(s) && !isSessionRunning(s.id)) n++;
+  const btn = $('btn-drawer');
+  if (!btn) return;
+  let badge = btn.querySelector('.menu-badge');
+  if (!badge) {
+    badge = document.createElement('span');
+    badge.className = 'menu-badge';
+    btn.appendChild(badge);
+  }
+  badge.classList.toggle('hidden', n === 0);
+  btn.setAttribute('aria-label', n ? `Projects & chats — ${n} unread` : 'Projects & chats');
+}
+
+async function loadMissingFavorites() {
+  const missing = Object.keys(state.starred || {}).filter((id) => !state.sessions.some((s) => s.id === id) && !state.favExtra.has(id));
+  await Promise.all(missing.slice(0, 20).map(async (id) => {
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
+      if (!r.ok) return;
+      const d = await r.json();
+      const row = d.session || d;
+      if (row?.id) state.favExtra.set(id, row);
+    } catch {}
+  }));
+}
+
+function projectForSession(s) {
+  const cwd = s?.cwd || '';
+  if (!cwd) {
+    // Brand-new rows can list before their cwd lands; fall back to folder membership we already know.
+    for (const p of state.projects) if ((state.projectSessions.get(p.id) || []).some((x) => x.id === s?.id)) return p;
+    return null;
+  }
+  let best = null;
+  for (const p of state.projects) {
+    const root = (p.primary_path || '').replace(/\/+$/, '');
+    if (root && (cwd === root || cwd.startsWith(root + '/')) && (!best || root.length > best.primary_path.length)) best = p;
+  }
+  return best;
+}
+
+function sessionRowEl(s, cls = 'nav-item') {
+  const isActive = state.activeStoredId === s.id;
+  const starred = isStarred(s.id);
+  const row = document.createElement('div');
+  row.className = `${cls} sess-row${isActive ? ' active' : ''}${isSessionUnread(s) ? ' unread' : ''}`;
+  const title = s.title || s.preview || s.id;
+  const when = formatRelTime(s.last_active || s.started_at);
+  row.innerHTML = `
+    <div class="nav-item-col" role="button" tabindex="0">
+      <div class="nav-item-title">${escapeHtml(title)}</div>
+      <div class="nav-item-sub">${when ? escapeHtml(when) + ' · ' : ''}${s.message_count || 0} msgs${s.source && s.source !== 'local' ? ' · ' + escapeHtml(s.source) : ''}</div>
+    </div>
+    ${sessionDotHtml(s)}
+    <button class="star-btn${starred ? ' starred' : ''}" aria-label="${starred ? 'Unfavorite' : 'Favorite'}">${starred ? '★' : '☆'}</button>`;
+  row.querySelector('.nav-item-col').addEventListener('click', () => resumeSession(s.id));
+  row.querySelector('.star-btn').addEventListener('click', (e) => toggleStar(s.id, e));
+  return row;
 }
 
 function renderSessionList() {
+  // Favorites (any folder), then Folders (renderProjectLists), then everything else.
+  const favBox = $('fav-list');
+  const favIds = Object.entries(state.starred || {}).sort((a, b) => b[1] - a[1]).map(([id]) => id);
+  favBox.innerHTML = '';
+  let favCount = 0;
+  for (const id of favIds) {
+    const s = findSessionRow(id);
+    if (!s) continue;
+    favBox.appendChild(sessionRowEl(s));
+    favCount++;
+  }
+  $('fav-section').classList.toggle('hidden', favCount === 0);
+
   const list = $('session-list');
   list.innerHTML = '';
-  for (const s of state.sessions) {
-    const isActive = state.activeStoredId === s.id;
-    const btn = document.createElement('button');
-    btn.className = 'nav-item' + (isActive ? ' active' : '');
-    const title = s.title || s.preview || s.id;
-    btn.innerHTML = `
-      <div class="nav-item-col">
-        <div class="nav-item-title">${escapeHtml(title)}</div>
-        <div class="nav-item-sub">${s.message_count || 0} msgs · ${escapeHtml(s.source || 'local')}</div>
-      </div>
-    `;
-    btn.addEventListener('click', () => resumeSession(s.id));
-    list.appendChild(btn);
-  }
+  const others = state.sessions.filter((s) => !isStarred(s.id) && !projectForSession(s));
+  for (const s of others) list.appendChild(sessionRowEl(s));
+  if (others.length === 0) list.innerHTML = '<div class="project-session-empty">No other chats</div>';
+  updateMenuBadge();
 }
 
 async function resumeSession(storedId) {
@@ -652,6 +820,9 @@ async function resumeSession(storedId) {
     adoptBgSession(res.session_id);
     state.activeSessionId = res.session_id;
     state.activeStoredId = res.stored_session_id || storedId;
+    markSeen(storedId, Date.now() / 1000);
+    if (state.activeStoredId !== storedId) markSeen(state.activeStoredId, Date.now() / 1000);
+    updateMenuBadge();
     state.sessionHasTurns = (res.messages || []).length > 0;
     if (res.info?.model) {
       state.currentModel = res.info.model;
@@ -1014,6 +1185,7 @@ async function ensureSession() {
   const res = await rpc('session.create', params);
   state.activeSessionId = res.session_id;
   state.activeStoredId = res.stored_session_id;
+  markSeen(state.activeStoredId, Date.now() / 1000); // start tracking unread for chats begun here
   return state.activeSessionId;
 }
 
@@ -1276,6 +1448,8 @@ async function flushQueueToServer(sid) {
 function parkActiveSession() {
   const sid = state.activeSessionId;
   const running = state.streaming && sid;
+  // Leaving = "last looked at now"; anything the turn writes after this shows as unread.
+  if (state.activeStoredId) markSeen(state.activeStoredId, Date.now() / 1000);
   if (sid && state.queue.length) flushQueueToServer(sid);
   state.queue = [];
   state.stopRequested = false;
@@ -1299,9 +1473,12 @@ function adoptBgSession(sid) {
 function handleBgSessionEvent(sid, type, payload) {
   const bg = state.bgSessions.get(sid);
   if (type === 'message.complete' || type === 'error') {
+    bg.done = true;
     const title = state.sessions.find((s) => s.id === bg.storedId)?.title || 'Background session';
     showToast(type === 'error' ? `${title}: error` : `✓ ${title} finished`, 3000);
     scheduleSessionsReload();
+    // The host persists the final row a beat after message.complete — poll again so the unread dot lands.
+    setTimeout(scheduleSessionsReload, 2500);
     clearTimeout(bg.closeTimer);
     // Release the runtime once it's idle; a server-queued follow-up restarts streaming and cancels this.
     bg.closeTimer = setTimeout(() => {
@@ -1310,6 +1487,7 @@ function handleBgSessionEvent(sid, type, payload) {
       if (state.connected) rpc('session.close', { session_id: sid }).catch(() => {});
     }, 15000);
   } else if (type === 'message.start' || type === 'message.delta' || type === 'tool.start') {
+    if (bg.done) { bg.done = false; scheduleSessionsReload(); }
     clearTimeout(bg.closeTimer);
     bg.closeTimer = null;
   }
@@ -1448,6 +1626,7 @@ function handleGatewayEvent(ev) {
     if (state.voiceReadAloud && finalText.trim()) {
       speakText(finalText);
     }
+    scheduleSessionsReload(); // refresh list + mark this turn as seen if we're looking at it
     setTimeout(drainQueue, 0);
     return;
   }
@@ -1827,8 +2006,11 @@ async function pollOAuthFlow(flowId, resEl) {
 
 // ── UI Wiring ─────────────────────────────────────────────────────────
 function openDrawer() {
+  renderSessionList();
+  renderProjectLists();
   $('drawer-backdrop').classList.remove('hidden');
   $('drawer').classList.remove('hidden');
+  if (state.connected) scheduleSessionsReload();
 }
 
 function openSheet(id) {
@@ -2012,11 +2194,16 @@ function initUI() {
     if (state.streaming && state.queue.length && state.activeSessionId) flushQueueToServer(state.activeSessionId);
   };
   window.addEventListener('pagehide', handOffQueue);
+  // Keep unread dots / menu badge fresh while the app is open.
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && state.connected) scheduleSessionsReload();
+  }, 30000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       handOffQueue();
       return;
     }
+    if (document.visibilityState === 'visible' && state.connected) scheduleSessionsReload();
     if (document.visibilityState === 'visible' && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
       state.reconnectAttempts = 0;
       connectWS();
