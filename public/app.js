@@ -346,6 +346,18 @@ function setConnStatus(status) {
 }
 
 // ── Projects (/20-areas/) & Sessions ──────────────────────────────────
+const NO_PROJECT = '__none__'; // localStorage marker: chats outside any project (host default cwd)
+
+// Start a fresh chat that isn't tied to any project folder.
+function selectNoProject(closeDrawer = true) {
+  state.activeProject = null;
+  localStorage.setItem('hm_project_id', NO_PROJECT);
+  updateProjectUI();
+  renderProjectLists();
+  if (closeDrawer) closeOverlays();
+  startNewChat();
+  if (closeDrawer) setTimeout(() => $('prompt-input').focus(), 50);
+}
 async function loadProjects() {
   const res = await rpc('projects.list', {});
   const all = (res.projects || []).filter((p) => !p.archived);
@@ -355,18 +367,18 @@ async function loadProjects() {
   state.projects = [...areas.sort((a, b) => a.name.localeCompare(b.name)), ...others];
 
   const savedId = localStorage.getItem('hm_project_id');
-  const picked =
+  const picked = savedId === NO_PROJECT ? null : (
     state.projects.find((p) => p.id === savedId) ||
     state.projects.find((p) => p.id === res.active_id) ||
     areas[0] ||
     state.projects[0] ||
-    null;
+    null);
 
   if (!state.activeProject && picked) {
     state.activeProject = picked;
     state.expandedProjectId = picked.id;
-    updateProjectUI();
   }
+  updateProjectUI();
   renderProjectLists();
   if (state.activeProject) {
     loadProjectSessions(state.activeProject).catch(() => {});
@@ -384,14 +396,14 @@ function shortPath(p) {
 }
 
 function updateProjectUI() {
-  const name = state.activeProject ? state.activeProject.name : 'Hermes';
+  const name = state.activeProject ? state.activeProject.name : 'No project';
   $('active-project-name').textContent = name;
-  $('empty-title').textContent = name;
+  $('empty-title').textContent = state.activeProject ? name : 'Hermes';
   $('empty-subtitle').textContent = state.activeProject?.primary_path
     ? shortPath(state.activeProject.primary_path)
-    : 'Connected to your Hermes host';
-  $('home-sessions-label').textContent = `Recent in ${name}`;
-  $('prompt-input').placeholder = `Start a session in ${name}…`;
+    : 'New chat outside any project';
+  $('home-sessions-label').textContent = state.activeProject ? `Recent in ${name}` : 'Recent chats outside projects';
+  $('prompt-input').placeholder = state.activeProject ? `Start a session in ${name}…` : 'Start a session…';
   renderHomeProjectSessions();
 }
 
@@ -471,12 +483,21 @@ function renderHomeProjectSessions() {
   if (!box) return;
   box.innerHTML = '';
   const proj = state.activeProject;
-  if (!proj) return;
-  if (!state.projectSessions.has(proj.id)) {
-    box.innerHTML = '<div class="home-session-empty">Loading sessions…</div>';
-    return;
+  let rows;
+  if (!proj) {
+    // No project: show recent chats that live outside every project folder.
+    rows = state.sessions.filter((s) => !projectForSession(s)).slice(0, 12);
+    if (rows.length === 0) {
+      box.innerHTML = '<div class="home-session-empty">No chats outside projects yet. Type above to start one.</div>';
+      return;
+    }
+  } else {
+    if (!state.projectSessions.has(proj.id)) {
+      box.innerHTML = '<div class="home-session-empty">Loading sessions…</div>';
+      return;
+    }
+    rows = sortWithStars(state.projectSessions.get(proj.id) || []);
   }
-  const rows = sortWithStars(state.projectSessions.get(proj.id) || []);
   if (rows.length === 0) {
     box.innerHTML = `<div class="home-session-empty">No recent sessions in ${escapeHtml(proj.name)} yet. Type above to start one.</div>`;
     return;
@@ -509,6 +530,23 @@ function renderProjectLists() {
   const chips = $('quick-projects');
   list.innerHTML = '';
   chips.innerHTML = '';
+
+  // "No project" — start a chat outside any folder (host default working directory).
+  const noProj = document.createElement('button');
+  noProj.className = 'nav-item no-project-item' + (!state.activeProject ? ' active' : '');
+  noProj.innerHTML = `
+    <div class="nav-item-col">
+      <div class="nav-item-title">+ New chat — no project</div>
+      <div class="nav-item-sub">Not tied to a folder</div>
+    </div>`;
+  noProj.addEventListener('click', () => selectNoProject(true));
+  list.appendChild(noProj);
+
+  const noChip = document.createElement('button');
+  noChip.className = 'quick-chip' + (!state.activeProject ? ' active' : '');
+  noChip.textContent = 'No project';
+  noChip.addEventListener('click', () => selectNoProject(false));
+  chips.appendChild(noChip);
 
   for (const p of state.projects) {
     const isActive = state.activeProject?.id === p.id;
@@ -643,6 +681,7 @@ async function loadSessions() {
   }
   renderSessionList();
   renderProjectLists();
+  if (!state.activeProject) renderHomeProjectSessions();
   if (state.expandedProjectId) {
     const p = state.projects.find((x) => x.id === state.expandedProjectId);
     if (p) loadProjectSessions(p).catch(() => {});
@@ -763,7 +802,7 @@ function projectForSession(s) {
   return best;
 }
 
-function sessionRowEl(s, cls = 'nav-item') {
+function sessionRowEl(s, cls = 'nav-item', extraHtml = '') {
   const isActive = state.activeStoredId === s.id;
   const starred = isStarred(s.id);
   const row = document.createElement('div');
@@ -774,6 +813,7 @@ function sessionRowEl(s, cls = 'nav-item') {
     <div class="nav-item-col" role="button" tabindex="0">
       <div class="nav-item-title">${escapeHtml(title)}</div>
       <div class="nav-item-sub">${when ? escapeHtml(when) + ' · ' : ''}${s.message_count || 0} msgs${s.source && s.source !== 'local' ? ' · ' + escapeHtml(s.source) : ''}</div>
+      ${extraHtml}
     </div>
     ${sessionDotHtml(s)}
     <button class="rename-btn" aria-label="Rename session" title="Rename">✎</button>
@@ -849,6 +889,75 @@ async function renameSession(storedId, title) {
   }
 }
 
+// ── Session search: instant title filter + host full-text search (titles + message bodies) ──
+let searchTimer = null;
+let searchSeq = 0;
+function knownSessionRows() {
+  const all = new Map();
+  const add = (s) => { if (s?.id && (!all.has(s.id) || sessionLastActive(s) > sessionLastActive(all.get(s.id)))) all.set(s.id, s); };
+  state.sessions.forEach(add);
+  state.favExtra.forEach(add);
+  for (const rows of state.projectSessions.values()) rows.forEach(add);
+  return [...all.values()];
+}
+
+function snippetHtml(snip) {
+  if (!snip) return '';
+  const clean = String(snip).replace(/\\+[nrt]/g, ' ').replace(/\\+"/g, '"').replace(/\s+/g, ' ').trim().slice(0, 220);
+  const html = escapeHtml(clean).replace(/&gt;&gt;&gt;/g, '<mark>').replace(/&lt;&lt;&lt;/g, '</mark>');
+  return `<div class="search-snippet">${html}</div>`;
+}
+
+function renderSearchResults(q, rows, statusText) {
+  const box = $('search-list');
+  box.innerHTML = '';
+  $('search-status').textContent = statusText;
+  for (const { s, snippet } of rows) box.appendChild(sessionRowEl(s, 'nav-item', snippetHtml(snippet)));
+  if (!rows.length) box.innerHTML = `<div class="project-session-empty">No sessions match “${escapeHtml(q)}”</div>`;
+}
+
+function runSessionSearch(raw) {
+  const q = raw.trim();
+  const searching = q.length > 0;
+  $('search-results').classList.toggle('hidden', !searching);
+  $('drawer-sections').classList.toggle('hidden', searching);
+  clearTimeout(searchTimer);
+  if (!searching) return;
+  const seq = ++searchSeq;
+  const needle = q.toLowerCase();
+  const local = knownSessionRows()
+    .filter((s) => `${s.title || ''} ${s.preview || ''}`.toLowerCase().includes(needle))
+    .sort((a, b) => sessionLastActive(b) - sessionLastActive(a))
+    .map((s) => ({ s, snippet: '' }));
+  renderSearchResults(q, local, local.length ? 'Searching messages…' : 'Searching…');
+  searchTimer = setTimeout(async () => {
+    try {
+      const r = await fetch(`/api/sessions/search?q=${encodeURIComponent(q)}&limit=30&exclude_sources=cron,oneshot`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      if (seq !== searchSeq) return;
+      const merged = new Map(local.map((x) => [x.s.id, x]));
+      for (const hit of d.results || []) {
+        const id = hit.session_id || hit.id;
+        if (!id) continue;
+        const known = findSessionRow(id);
+        const s = { ...hit, ...(known || {}), id, title: (known?.title || hit.title || '') };
+        const prev = merged.get(id);
+        merged.set(id, { s, snippet: hit.snippet || prev?.snippet || '' });
+      }
+      const rows = [...merged.values()].sort((a, b) => sessionLastActive(b.s) - sessionLastActive(a.s));
+      renderSearchResults(q, rows, `${rows.length} result${rows.length === 1 ? '' : 's'}`);
+    } catch (e) {
+      if (seq === searchSeq) renderSearchResults(q, local, `${local.length} title matches · message search failed`);
+    }
+  }, 280);
+}
+
+function clearSessionSearch() {
+  const input = $('session-search');
+  if (input && input.value) { input.value = ''; runSessionSearch(''); }
+}
+
 function renderSessionList() {
   // Favorites (any folder), then Folders (renderProjectLists), then everything else.
   const favBox = $('fav-list');
@@ -873,6 +982,7 @@ function renderSessionList() {
 
 async function resumeSession(storedId) {
   closeOverlays();
+  clearSessionSearch();
   const reqSeq = ++state.resumeReqSeq;
   // Never interrupt: a running turn keeps working on the host in the background.
   parkActiveSession();
@@ -900,13 +1010,12 @@ async function resumeSession(storedId) {
       state.currentProvider = normalizeProviderSlug(res.info.provider || state.currentProvider);
       updateModelPill();
     }
-    if (res.info?.project?.id) {
-      const match = state.projects.find((p) => p.id === res.info.project.id);
-      if (match) {
-        state.activeProject = match;
-        updateProjectUI();
-        renderProjectLists();
-      }
+    const resumedProject = (res.info?.project?.id && state.projects.find((p) => p.id === res.info.project.id))
+      || projectForSession({ id: storedId, cwd: res.info?.cwd || findSessionRow(storedId)?.cwd || '' });
+    if ((resumedProject?.id || null) !== (state.activeProject?.id || null)) {
+      state.activeProject = resumedProject || null;
+      updateProjectUI();
+      renderProjectLists();
     }
     renderHistory(res.messages || []);
     if (res.running) beginStreamBubble(res.session_id);
@@ -2249,6 +2358,10 @@ function initUI() {
   };
 
   $('btn-new-chat').onclick = startNewChat;
+
+  const searchInput = $('session-search');
+  searchInput.addEventListener('input', () => runSessionSearch(searchInput.value));
+  searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchInput.blur(); if (e.key === 'Escape') clearSessionSearch(); });
 
   const input = $('prompt-input');
   input.addEventListener('input', () => { autoResizeInput(); updateSendButtons(); });

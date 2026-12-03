@@ -137,7 +137,18 @@
       <button id="btn-drawer-close" class="icon-btn" aria-label="Close">✕</button>
     </div>
 
+    <div class="drawer-search">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="session-search" type="search" placeholder="Search sessions & messages…" autocomplete="off" autocorrect="off" autocapitalize="off" enterkeyhint="search" />
+    </div>
+
     <div class="drawer-body">
+      <div id="search-results" class="drawer-section hidden">
+        <div id="search-status" class="drawer-section-title">Results</div>
+        <div id="search-list" class="session-list"></div>
+      </div>
+
+      <div id="drawer-sections">
       <div id="fav-section" class="drawer-section hidden">
         <div class="drawer-section-title">Favorites</div>
         <div id="fav-list" class="session-list"></div>
@@ -151,6 +162,7 @@
       <div class="drawer-section">
         <div class="drawer-section-title">Chats</div>
         <div id="session-list" class="session-list"></div>
+      </div>
       </div>
     </div>
   </aside>

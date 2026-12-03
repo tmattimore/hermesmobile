@@ -764,6 +764,33 @@ html, body {
   min-height: 0;
 }
 .drawer-sessions { flex: 1; overflow: hidden; }
+/* Drawer search */
+.drawer-search {
+  display: flex; align-items: center; gap: 8px;
+  margin: 8px 12px 2px;
+  padding: 0 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--text-soft);
+  flex-shrink: 0;
+}
+.drawer-search input {
+  flex: 1; min-width: 0;
+  border: none; outline: none; background: transparent;
+  color: var(--text);
+  font: 16px var(--font-sans); /* ≥16px: no iOS focus zoom */
+  padding: 9px 0;
+}
+.search-snippet {
+  margin-top: 3px;
+  font-size: 12px; line-height: 1.35;
+  color: var(--text-muted);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.search-snippet mark { background: var(--accent-soft); color: var(--accent); border-radius: 3px; padding: 0 2px; }
+.no-project-item .nav-item-title { color: var(--accent); font-weight: 600; }
+
 /* One scroll container for Favorites → Folders → Chats */
 .drawer-body {
   flex: 1;
