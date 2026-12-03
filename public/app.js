@@ -36,6 +36,12 @@ const state = {
   resumeReqSeq: 0,
   serverRequests: [],
 
+  // Desktop-parity busy handling: sends during a live turn queue here; each can be steered in.
+  queue: [],                 // [{ id, text, attachments }]
+  stopRequested: false,      // Stop pauses auto-drain of the queue
+  steeredThisTurn: false,
+  bgSessions: new Map(),     // runtime sid -> { storedId, closeTimer } — turns left running on the host
+
   voiceReadAloud: localStorage.getItem('hm_voice_read_aloud') === '1',
   audioPlayer: null,
   audioReqSeq: 0,
@@ -229,11 +235,16 @@ function connectWS() {
     setConnStatus('connected');
     try {
       await Promise.all([loadStars(), loadProjects(), loadSessions(), loadModelOptions(false, true)]);
-      // Re-attach runtime session if we were viewing a stored session before disconnect
+      // Re-attach runtime session if we were viewing a stored session before disconnect.
+      // The turn kept running on the host while we were away — repaint and follow it live.
       if (state.activeStoredId) {
         try {
           const res = await rpc('session.resume', { session_id: state.activeStoredId });
           state.activeSessionId = res.session_id;
+          resetStream();
+          if ((res.messages || []).length) renderHistory(res.messages);
+          if (res.running) beginStreamBubble(res.session_id);
+          else setTimeout(drainQueue, 0);
         } catch {
           state.activeSessionId = null;
         }
@@ -275,8 +286,11 @@ function connectWS() {
     state.activeSessionId = null; // runtime sessions are bound to the socket
     setConnStatus('error');
     if (state.streaming) {
-      resetStream('Connection lost while streaming — reconnecting…');
+      resetStream('Reconnecting — the turn keeps running on your host…');
     }
+    // Background runtimes were bound to this socket; the host parks them and keeps them running.
+    for (const bg of state.bgSessions.values()) clearTimeout(bg.closeTimer);
+    state.bgSessions.clear();
     clearServerRequests(false);
     for (const entry of state.pendingRpc.values()) {
       clearTimeout(entry.timer);
@@ -621,27 +635,21 @@ function renderSessionList() {
 async function resumeSession(storedId) {
   closeOverlays();
   const reqSeq = ++state.resumeReqSeq;
-  if (state.streaming && state.activeSessionId && state.connected) {
-    rpc('session.interrupt', { session_id: state.activeSessionId }).catch(() => {});
-  }
-  resetStream();
-  clearServerRequests(true);
-  const prevSid = state.activeSessionId;
+  // Never interrupt: a running turn keeps working on the host in the background.
+  parkActiveSession();
   state.activeSessionId = null;
-  if (prevSid && state.connected) {
-    rpc('session.close', { session_id: prevSid }).catch(() => {});
-  }
 
   showToast('Opening session…');
   try {
     const res = await rpc('session.resume', { session_id: storedId });
     if (reqSeq !== state.resumeReqSeq) {
-      // A newer resume superseded this one — close the orphaned runtime session
-      if (res?.session_id && state.connected) {
+      // A newer resume superseded this one — release it unless it's mid-turn
+      if (res?.session_id && state.connected && !res.running && !state.bgSessions.has(res.session_id)) {
         rpc('session.close', { session_id: res.session_id }).catch(() => {});
       }
       return;
     }
+    adoptBgSession(res.session_id);
     state.activeSessionId = res.session_id;
     state.activeStoredId = res.stored_session_id || storedId;
     state.sessionHasTurns = (res.messages || []).length > 0;
@@ -659,6 +667,7 @@ async function resumeSession(storedId) {
       }
     }
     renderHistory(res.messages || []);
+    if (res.running) beginStreamBubble(res.session_id);
     renderSessionList();
   } catch (e) {
     if (reqSeq === state.resumeReqSeq) {
@@ -697,14 +706,7 @@ function renderHistory(messages) {
 
 function startNewChat() {
   state.resumeReqSeq++;
-  if (state.streaming && state.activeSessionId && state.connected) {
-    rpc('session.interrupt', { session_id: state.activeSessionId }).catch(() => {});
-  }
-  resetStream();
-  clearServerRequests(true);
-  if (state.activeSessionId && state.connected) {
-    rpc('session.close', { session_id: state.activeSessionId }).catch(() => {});
-  }
+  parkActiveSession();
   state.activeSessionId = null;
   state.activeStoredId = null;
   state.sessionHasTurns = false;
@@ -1083,18 +1085,32 @@ function appendMessage(role, text, meta = {}) {
   return wrap;
 }
 
-async function sendPrompt(rawText) {
+async function sendPrompt(rawText, presetAttachments) {
+  const fromComposer = rawText == null;
   const text = (rawText ?? $('prompt-input').value).trim();
-  const attachments = [...state.pendingAttachments];
-  if ((!text && attachments.length === 0) || state.streaming) return;
+  const attachments = presetAttachments ? [...presetAttachments] : [...state.pendingAttachments];
+  if (!text && attachments.length === 0) return;
 
   // Unlock shared Audio element on user tap so iOS Safari allows auto-playback after message.complete
   if (state.voiceReadAloud) unlockAudioPlayer();
 
-  $('prompt-input').value = '';
-  autoResizeInput();
-  state.pendingAttachments = [];
-  renderAttachTray();
+  if (fromComposer) {
+    $('prompt-input').value = '';
+    autoResizeInput();
+  }
+  if (!presetAttachments) {
+    state.pendingAttachments = [];
+    renderAttachTray();
+  }
+
+  // Busy: queue like Hermes desktop; the user can Steer any queued item into the live turn.
+  if (state.streaming) {
+    state.queue.push({ id: `q${Date.now()}${Math.random().toString(36).slice(2, 6)}`, text, attachments });
+    updateSendButtons();
+    return;
+  }
+  state.stopRequested = false;
+  state.steeredThisTurn = false;
   updateSendButtons();
 
   const userMsgEl = appendMessage('user', text, { attachments });
@@ -1139,6 +1155,166 @@ async function sendPrompt(rawText) {
   }
 }
 
+// ── Queue / Steer / Background sessions (Hermes desktop parity) ───────
+function beginStreamBubble(sid, label = 'Working…') {
+  state.streaming = true;
+  state.streamSessionId = sid;
+  state.streamBuffer = '';
+  state.streamTools.clear();
+  state.streamMsgEl = appendMessage('assistant', '', { model: `${providerDisplayName(state.currentProvider)} · ${state.currentModel}` });
+  const thinkEl = state.streamMsgEl.querySelector('.thinking-line');
+  thinkEl.textContent = label;
+  thinkEl.classList.remove('hidden');
+  scrollChatToBottom(true);
+  updateSendButtons();
+}
+
+function renderQueue() {
+  const box = $('queue-list');
+  if (!box) return;
+  box.innerHTML = '';
+  box.classList.toggle('hidden', state.queue.length === 0);
+  if (state.queue.length === 0) return;
+  const head = document.createElement('div');
+  head.className = 'queue-head';
+  head.textContent = state.streaming
+    ? `${state.queue.length} queued — runs after this turn`
+    : `${state.queue.length} queued${state.stopRequested ? ' — paused' : ''}`;
+  box.appendChild(head);
+  for (const item of state.queue) {
+    const row = document.createElement('div');
+    row.className = 'queue-item';
+    const preview = item.text || item.attachments.map((a) => a.name).join(', ');
+    const attachNote = item.attachments.length ? ` · 📎${item.attachments.length}` : '';
+    // Steer only carries text; attachment items wait for their own turn (same as desktop).
+    const canSteer = state.streaming && item.text && item.attachments.length === 0;
+    row.innerHTML = `
+      <span class="queue-text">${escapeHtml(preview)}${attachNote}</span>
+      ${state.streaming
+        ? (canSteer ? '<button class="queue-btn steer" title="Correct the current turn now">Steer</button>' : '')
+        : '<button class="queue-btn steer">Send</button>'}
+      <button class="queue-btn remove" aria-label="Remove from queue">✕</button>`;
+    row.querySelector('.steer')?.addEventListener('click', () => steerQueued(item.id));
+    row.querySelector('.remove').addEventListener('click', () => {
+      state.queue = state.queue.filter((q) => q.id !== item.id);
+      renderQueue();
+    });
+    box.appendChild(row);
+  }
+}
+
+function takeQueued(id) {
+  const item = state.queue.find((q) => q.id === id);
+  if (item) state.queue = state.queue.filter((q) => q.id !== id);
+  return item;
+}
+
+async function steerQueued(id) {
+  const item = state.queue.find((q) => q.id === id);
+  if (!item) return;
+  if (!state.streaming) {
+    takeQueued(id);
+    renderQueue();
+    sendPrompt(item.text, item.attachments);
+    return;
+  }
+  const sid = state.streamSessionId || state.activeSessionId;
+  if (!sid) return;
+  try {
+    const res = await rpc('session.redirect', { session_id: sid, text: item.text });
+    if (res?.status !== 'redirected' && res?.status !== 'queued') throw new Error(res?.status || 'rejected');
+    takeQueued(id);
+    // Seal the partial reply, show the correction, and stream the redirected turn into a fresh bubble.
+    if (state.streamMsgEl) {
+      if (state.streamRenderRaf) { cancelAnimationFrame(state.streamRenderRaf); state.streamRenderRaf = null; }
+      const bubble = state.streamMsgEl.querySelector('.msg-bubble');
+      if (bubble) bubble.innerHTML = renderMarkdown(state.streamBuffer);
+      state.streamMsgEl.querySelector('.thinking-line')?.classList.add('hidden');
+      if (!state.streamBuffer.trim() && !state.streamMsgEl.querySelector('.tool-pill')) state.streamMsgEl.remove();
+    }
+    appendMessage('user', item.text);
+    state.steeredThisTurn = true;
+    beginStreamBubble(sid, 'Steering…');
+    showToast(res.status === 'queued' ? 'Steer queued for next step' : 'Steered');
+  } catch (e) {
+    // Turn ended or agent can't redirect right now — leave it queued so it still runs next.
+    showToast('Couldn’t steer — it’ll run after this turn');
+  }
+  renderQueue();
+}
+
+function drainQueue() {
+  if (state.streaming || state.stopRequested || state.queue.length === 0) {
+    renderQueue();
+    return;
+  }
+  const next = state.queue.shift();
+  renderQueue();
+  sendPrompt(next.text, next.attachments);
+}
+
+// Hand any client-side queue to the host so it keeps running without this tab.
+async function flushQueueToServer(sid) {
+  if (!sid || !state.connected || state.queue.length === 0) return;
+  const items = state.queue.splice(0);
+  renderQueue();
+  for (const item of items) {
+    try {
+      let finalPrompt = item.text;
+      if (item.attachments.length) {
+        const refs = await uploadAndAttachAll(sid, item.attachments);
+        finalPrompt = [refs.join(' '), item.text].filter(Boolean).join('\n') || 'Please inspect the attached image(s)/file(s).';
+      }
+      await rpc('prompt.submit', { session_id: sid, text: finalPrompt, queued: true });
+    } catch (e) {
+      console.warn('queue flush failed', e);
+    }
+  }
+}
+
+// Leave the current session without stopping it: running turns keep going on the host.
+function parkActiveSession() {
+  const sid = state.activeSessionId;
+  const running = state.streaming && sid;
+  if (sid && state.queue.length) flushQueueToServer(sid);
+  state.queue = [];
+  state.stopRequested = false;
+  resetStream();
+  if (!sid || !state.connected) return;
+  if (running) {
+    state.bgSessions.set(sid, { storedId: state.activeStoredId, closeTimer: null });
+  } else {
+    clearServerRequests(true);
+    rpc('session.close', { session_id: sid }).catch(() => {});
+  }
+}
+
+function adoptBgSession(sid) {
+  const bg = state.bgSessions.get(sid);
+  if (!bg) return;
+  clearTimeout(bg.closeTimer);
+  state.bgSessions.delete(sid);
+}
+
+function handleBgSessionEvent(sid, type, payload) {
+  const bg = state.bgSessions.get(sid);
+  if (type === 'message.complete' || type === 'error') {
+    const title = state.sessions.find((s) => s.id === bg.storedId)?.title || 'Background session';
+    showToast(type === 'error' ? `${title}: error` : `✓ ${title} finished`, 3000);
+    scheduleSessionsReload();
+    clearTimeout(bg.closeTimer);
+    // Release the runtime once it's idle; a server-queued follow-up restarts streaming and cancels this.
+    bg.closeTimer = setTimeout(() => {
+      if (!state.bgSessions.has(sid) || state.activeSessionId === sid) return;
+      state.bgSessions.delete(sid);
+      if (state.connected) rpc('session.close', { session_id: sid }).catch(() => {});
+    }, 15000);
+  } else if (type === 'message.start' || type === 'message.delta' || type === 'tool.start') {
+    clearTimeout(bg.closeTimer);
+    bg.closeTimer = null;
+  }
+}
+
 let sessionsReloadTimer = null;
 function scheduleSessionsReload() {
   if (sessionsReloadTimer) return;
@@ -1168,6 +1344,11 @@ function handleGatewayEvent(ev) {
     return;
   }
 
+  if (session_id && state.bgSessions.has(session_id) && session_id !== state.activeSessionId) {
+    handleBgSessionEvent(session_id, type, payload);
+    return;
+  }
+
   if (session_id && state.activeSessionId && session_id !== state.activeSessionId) {
     return;
   }
@@ -1176,6 +1357,20 @@ function handleGatewayEvent(ev) {
     state.currentModel = payload.model;
     if (payload.provider) state.currentProvider = normalizeProviderSlug(payload.provider);
     updateModelPill();
+    return;
+  }
+
+  // A turn we didn't start from this tab (server-drained queue, desktop, reattach) — show it live.
+  if (!state.streamMsgEl && session_id && session_id === state.activeSessionId
+      && ['message.start', 'thinking.delta', 'tool.start', 'message.delta'].includes(type)) {
+    beginStreamBubble(session_id);
+  }
+  if (type === 'message.complete' && !state.streamMsgEl && session_id && session_id === state.activeSessionId) {
+    const t = payload?.text || '';
+    if (t.trim()) appendMessage('assistant', t, { model: payload?.usage?.model || state.currentModel });
+    state.streaming = false;
+    updateSendButtons();
+    setTimeout(drainQueue, 0);
     return;
   }
 
@@ -1232,7 +1427,10 @@ function handleGatewayEvent(ev) {
       cancelAnimationFrame(state.streamRenderRaf);
       state.streamRenderRaf = null;
     }
-    const finalText = payload?.text || state.streamBuffer || '';
+    // After a steer the fresh bubble holds only the redirected segment; prefer what streamed into it.
+    const finalText = state.steeredThisTurn
+      ? (state.streamBuffer || payload?.text || '')
+      : (payload?.text || state.streamBuffer || '');
     const bubble = state.streamMsgEl.querySelector('.msg-bubble');
     bubble.innerHTML = renderMarkdown(finalText);
     state.streamMsgEl.dataset.rawText = finalText;
@@ -1243,12 +1441,14 @@ function handleGatewayEvent(ev) {
     state.streaming = false;
     state.streamSessionId = null;
     state.streamMsgEl = null;
+    state.steeredThisTurn = false;
     updateSendButtons();
     scrollChatToBottom(false);
 
     if (state.voiceReadAloud && finalText.trim()) {
       speakText(finalText);
     }
+    setTimeout(drainQueue, 0);
     return;
   }
 
@@ -1335,6 +1535,8 @@ function handleServerRequest(msg, ws) {
 async function interruptTurn() {
   const sid = state.streamSessionId || state.activeSessionId;
   if (!sid) return;
+  state.stopRequested = true; // keep queued items, but don't auto-run them after a Stop
+  renderQueue();
   try {
     await rpc('session.interrupt', { session_id: sid });
     showToast('Interrupted');
@@ -1733,9 +1935,20 @@ function autoResizeInput() {
 function updateSendButtons() {
   const hasText = $('prompt-input').value.trim().length > 0;
   const hasAttach = state.pendingAttachments.length > 0;
-  $('btn-send').disabled = (!hasText && !hasAttach) || state.streaming;
-  $('btn-send').classList.toggle('hidden', state.streaming);
-  $('btn-stop').classList.toggle('hidden', !state.streaming);
+  // Send stays put while a turn runs — a mid-turn send queues (and can be steered).
+  $('btn-send').disabled = !hasText && !hasAttach;
+  $('btn-send').classList.toggle('queueing', state.streaming);
+  $('btn-send').setAttribute('aria-label', state.streaming ? 'Queue message' : 'Send');
+  $('run-strip').classList.toggle('hidden', !state.streaming);
+  const input = $('prompt-input');
+  if (state.streaming) {
+    if (!input.dataset.idlePlaceholder) input.dataset.idlePlaceholder = input.placeholder;
+    input.placeholder = 'Queue a follow-up…';
+  } else if (input.dataset.idlePlaceholder) {
+    input.placeholder = input.dataset.idlePlaceholder;
+    delete input.dataset.idlePlaceholder;
+  }
+  renderQueue();
 }
 
 function initUI() {
@@ -1793,8 +2006,17 @@ function initUI() {
     }
   });
 
-  // Reconnect immediately when returning to the PWA on iOS or regaining network
+  // Reconnect immediately when returning to the PWA on iOS or regaining network.
+  // Leaving the app: hand queued follow-ups to the host so they run even if iOS suspends us.
+  const handOffQueue = () => {
+    if (state.streaming && state.queue.length && state.activeSessionId) flushQueueToServer(state.activeSessionId);
+  };
+  window.addEventListener('pagehide', handOffQueue);
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      handOffQueue();
+      return;
+    }
     if (document.visibilityState === 'visible' && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
       state.reconnectAttempts = 0;
       connectWS();
