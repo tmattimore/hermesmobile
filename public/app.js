@@ -494,7 +494,11 @@ function renderHomeProjectSessions() {
       </div>
       <button class="star-btn${starred ? ' starred' : ''}" aria-label="${starred ? 'Unstar' : 'Star'}" title="${starred ? 'Unstar' : 'Star'}">${starred ? '★' : '☆'}</button>
     `;
-    card.querySelector('.nav-item-col').addEventListener('click', () => resumeSession(s.id));
+    card.querySelector('.nav-item-col').addEventListener('click', () => {
+      if (card.dataset.longPressed) { delete card.dataset.longPressed; return; }
+      resumeSession(s.id);
+    });
+    attachLongPress(card.querySelector('.nav-item-col'), () => { card.dataset.longPressed = '1'; promptRename(s); });
     card.querySelector('.star-btn').addEventListener('click', (e) => toggleStar(s.id, e));
     box.appendChild(card);
   }
@@ -772,10 +776,77 @@ function sessionRowEl(s, cls = 'nav-item') {
       <div class="nav-item-sub">${when ? escapeHtml(when) + ' · ' : ''}${s.message_count || 0} msgs${s.source && s.source !== 'local' ? ' · ' + escapeHtml(s.source) : ''}</div>
     </div>
     ${sessionDotHtml(s)}
+    <button class="rename-btn" aria-label="Rename session" title="Rename">✎</button>
     <button class="star-btn${starred ? ' starred' : ''}" aria-label="${starred ? 'Unfavorite' : 'Favorite'}">${starred ? '★' : '☆'}</button>`;
-  row.querySelector('.nav-item-col').addEventListener('click', () => resumeSession(s.id));
+  const col = row.querySelector('.nav-item-col');
+  col.addEventListener('click', () => {
+    if (row.dataset.longPressed) { delete row.dataset.longPressed; return; }
+    resumeSession(s.id);
+  });
+  attachLongPress(col, () => { row.dataset.longPressed = '1'; promptRename(s); });
+  row.querySelector('.rename-btn').addEventListener('click', (e) => { e.stopPropagation(); promptRename(s); });
   row.querySelector('.star-btn').addEventListener('click', (e) => toggleStar(s.id, e));
   return row;
+}
+
+function attachLongPress(el, fn, ms = 550) {
+  let timer = null, startX = 0, startY = 0;
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  el.addEventListener('touchstart', (e) => {
+    const t = e.touches[0];
+    startX = t.clientX; startY = t.clientY;
+    timer = setTimeout(() => { timer = null; fn(); }, ms);
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    if (Math.abs(t.clientX - startX) > 8 || Math.abs(t.clientY - startY) > 8) cancel();
+  }, { passive: true });
+  el.addEventListener('touchend', cancel);
+  el.addEventListener('touchcancel', cancel);
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); });
+}
+
+function promptRename(s) {
+  const current = s.title || s.preview || '';
+  const next = window.prompt('Rename session', current);
+  if (next == null) return;
+  const title = next.trim();
+  if (!title || title === current) return;
+  renameSession(s.id, title);
+}
+
+// Writes the title to the shared state.db via the gateway's session.title (title_source=user,
+// so auto-titling won't overwrite it) — Hermes desktop reads the same row.
+async function renameSession(storedId, title) {
+  if (!state.connected) { showToast('Not connected'); return; }
+  let runtimeSid = null;
+  let temporary = false;
+  if (storedId === state.activeStoredId && state.activeSessionId) runtimeSid = state.activeSessionId;
+  for (const [sid, bg] of state.bgSessions) if (!runtimeSid && bg.storedId === storedId) runtimeSid = sid;
+  try {
+    if (!runtimeSid) {
+      const res = await rpc('session.resume', { session_id: storedId, lazy: true, omit_messages: true });
+      runtimeSid = res.session_id;
+      temporary = !res.running;
+    }
+    const r = await rpc('session.title', { session_id: runtimeSid, title });
+    const applied = r?.title || title;
+    for (const s of [state.sessions.find((x) => x.id === storedId), state.favExtra.get(storedId),
+      ...[...state.projectSessions.values()].map((rows) => rows.find((x) => x.id === storedId))]) {
+      if (s) s.title = applied;
+    }
+    renderSessionList();
+    renderProjectLists();
+    renderHomeProjectSessions();
+    showToast(r?.pending ? 'Renamed (saves after first message)' : 'Renamed');
+    scheduleSessionsReload();
+  } catch (e) {
+    showToast('Rename failed: ' + e.message, 3500);
+  } finally {
+    if (temporary && runtimeSid && runtimeSid !== state.activeSessionId && !state.bgSessions.has(runtimeSid)) {
+      rpc('session.close', { session_id: runtimeSid }).catch(() => {});
+    }
+  }
 }
 
 function renderSessionList() {

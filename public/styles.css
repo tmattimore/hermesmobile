@@ -775,8 +775,18 @@ html, body {
 .drawer-body .project-list,
 .drawer-body .session-list { max-height: none; overflow: visible; }
 
-/* Session rows: dot slot · title/meta · star */
+/* Session rows: title/meta · dot · rename · star */
 .sess-row { display: flex; align-items: center; gap: 6px; }
+.sess-row .nav-item-col,
+.home-session-card .nav-item-col { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.rename-btn {
+  border: none; background: transparent; cursor: pointer;
+  color: var(--text-soft); font-size: 15px; line-height: 1;
+  width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  opacity: 0.7;
+}
+.rename-btn:active { background: var(--bg-hover); opacity: 1; }
 .sess-row .nav-item-col { flex: 1; min-width: 0; cursor: pointer; }
 .sess-row .nav-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sess-row.unread .nav-item-title { font-weight: 650; color: var(--text); }
