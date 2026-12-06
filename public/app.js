@@ -114,7 +114,31 @@ function renderMarkdown(raw) {
     if (inOl) { out.push('</ol>'); inOl = false; }
   };
 
-  for (const line of lines) {
+  const isTableRow = (l) => /^\s*\|.*\|\s*$/.test(l);
+  const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l) && l.includes('-');
+  const splitCells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // GFM tables (header + separator), or a bare run of ≥2 pipe rows the model emitted without one.
+    if (isTableRow(line) && i + 1 < lines.length && (isTableSep(lines[i + 1]) || isTableRow(lines[i + 1]))) {
+      closeLists();
+      const hasHeader = isTableSep(lines[i + 1]);
+      const rows = [];
+      let j = i;
+      if (hasHeader) { rows.push(splitCells(lines[i])); j = i + 2; }
+      while (j < lines.length && (isTableRow(lines[j]) || (isTableSep(lines[j]) && !hasHeader))) {
+        if (!isTableSep(lines[j])) rows.push(splitCells(lines[j]));
+        j++;
+      }
+      const cols = Math.max(...rows.map((r) => r.length));
+      const cellRow = (r, tag) => `<tr>${Array.from({ length: cols }, (_, k) => `<${tag}>${r[k] ?? ''}</${tag}>`).join('')}</tr>`;
+      const head = hasHeader ? `<thead>${cellRow(rows[0], 'th')}</thead>` : '';
+      const body = (hasHeader ? rows.slice(1) : rows).map((r) => cellRow(r, 'td')).join('');
+      out.push(`<div class="md-table-wrap"><table>${head}<tbody>${body}</tbody></table></div>`);
+      i = j - 1;
+      continue;
+    }
     if (/^\u0000BLOCK\d+\u0000$/.test(line.trim())) {
       closeLists();
       out.push(line.trim());
@@ -1050,7 +1074,7 @@ function renderHistory(messages) {
   for (const m of visible) {
     const text = extractMessageText(m);
     if (!text.trim()) continue;
-    appendMessage(m.role, text, { model: m.model || '' });
+    appendMessage(m.role, text, { model: m.model || '', rowId: m.row_id ?? null });
   }
   scrollChatToBottom(true);
 }
@@ -1423,13 +1447,36 @@ function appendMessage(role, text, meta = {}) {
     label.textContent = meta.model || '';
     metaEl.appendChild(label);
 
-    const speakBtn = document.createElement('button');
-    speakBtn.className = 'msg-speak-btn';
-    speakBtn.textContent = '🔊 Speak';
-    speakBtn.addEventListener('click', () => speakText(wrap.dataset.rawText || text));
-    metaEl.appendChild(speakBtn);
+    const actions = document.createElement('div');
+    actions.className = 'msg-actions';
+    const mkBtn = (cls, title, svg, onClick) => {
+      const b = document.createElement('button');
+      b.className = `msg-act ${cls}`;
+      b.setAttribute('aria-label', title);
+      b.title = title;
+      b.innerHTML = svg;
+      b.addEventListener('click', (e) => { e.stopPropagation(); onClick(b); });
+      actions.appendChild(b);
+      return b;
+    };
+    mkBtn('copy', 'Copy',
+      '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
+      (b) => copyMessageText(wrap.dataset.rawText || text, b));
+    mkBtn('regen', 'Regenerate',
+      '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.5-6.3L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.5 6.3L3 16"/><path d="M3 21v-5h5"/></svg>',
+      () => regenerateFrom(wrap));
+    mkBtn('speak', 'Read aloud',
+      '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></svg>',
+      () => speakText(wrap.dataset.rawText || text));
+    metaEl.appendChild(actions);
     wrap.appendChild(metaEl);
     wrap.dataset.rawText = text;
+  } else if (role === 'user') {
+    wrap.dataset.rawText = text;
+    if (meta.rowId != null) wrap.dataset.rowId = String(meta.rowId);
+    // Long-press your own message to copy it.
+    const bubble = wrap.querySelector('.msg-bubble');
+    if (bubble) attachLongPress(bubble, () => copyMessageText(wrap.dataset.rawText || text));
   }
 
   $('messages').appendChild(wrap);
@@ -1437,7 +1484,7 @@ function appendMessage(role, text, meta = {}) {
   return wrap;
 }
 
-async function sendPrompt(rawText, presetAttachments) {
+async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
   const fromComposer = rawText == null;
   const text = (rawText ?? $('prompt-input').value).trim();
   const attachments = presetAttachments ? [...presetAttachments] : [...state.pendingAttachments];
@@ -1491,10 +1538,12 @@ async function sendPrompt(rawText, presetAttachments) {
       thinkEl.textContent = 'Thinking…';
     }
     state.sessionHasTurns = true;
-    await rpc('prompt.submit', { session_id: sid, text: finalPrompt });
+    const submitRes = await rpc('prompt.submit', { session_id: sid, text: finalPrompt, ...(submitExtra || {}) });
+    if (submitRes?.user_row_id != null && userMsgEl) userMsgEl.dataset.rowId = String(submitRes.user_row_id);
+    return true;
   } catch (e) {
     // Restore user's text and attachments on send failure so nothing is lost
-    if (text && !$('prompt-input').value.trim()) {
+    if (fromComposer && text && !$('prompt-input').value.trim()) {
       $('prompt-input').value = text;
       autoResizeInput();
     }
@@ -1504,6 +1553,65 @@ async function sendPrompt(rawText, presetAttachments) {
     }
     userMsgEl?.remove();
     finishStreamError(e.message);
+    return false;
+  }
+}
+
+// ── Message actions: copy / regenerate ────────────────────────────────
+async function copyMessageText(text, btn) {
+  const value = String(text || '');
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(value);
+    ok = true;
+  } catch {
+    // Fallback for contexts where the async clipboard API is blocked.
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  if (btn && ok) {
+    btn.classList.add('done');
+    setTimeout(() => btn.classList.remove('done'), 1200);
+  }
+  showToast(ok ? 'Copied' : 'Copy failed', 1400);
+}
+
+// Regenerate = desktop's rewind: cut history before the user turn that produced this reply
+// (truncate_before_row_id + confirm_truncate) and resubmit the same text.
+async function regenerateFrom(assistantEl) {
+  if (state.streaming) { showToast('Wait for the current turn or tap Stop first'); return; }
+  let userEl = assistantEl.previousElementSibling;
+  while (userEl && !userEl.classList.contains('user')) userEl = userEl.previousElementSibling;
+  if (!userEl) { showToast('Nothing to regenerate'); return; }
+  const text = userEl.dataset.rawText || userEl.querySelector('.msg-bubble')?.textContent || '';
+  const rowId = Number(userEl.dataset.rowId);
+  if (!text.trim() || !Number.isInteger(rowId)) {
+    showToast('Can’t regenerate this one yet — reopen the session and try again', 3000);
+    return;
+  }
+  if (!state.activeSessionId) { showToast('Not connected to this session'); return; }
+  // Drop the old turn (and anything after it) from view; the host truncates the same span.
+  const removed = [];
+  for (let el = userEl; el; el = el.nextElementSibling) removed.push(el);
+  // Rewinding the very first turn empties the transcript; the host needs explicit consent for that too.
+  const isFirstTurn = $('messages').querySelector('.msg.user') === userEl;
+  removed.forEach((el) => el.remove());
+  const ok = await sendPrompt(text, [], {
+    truncate_before_row_id: rowId,
+    confirm_truncate: true,
+    ...(isFirstTurn ? { confirm_empty_truncate: true } : {}),
+  });
+  if (!ok) {
+    // Host refused the rewind (history unchanged) — put the old turn back above the error note.
+    const box = $('messages');
+    const errEl = box.lastElementChild;
+    for (const el of removed) box.insertBefore(el, errEl);
   }
 }
 

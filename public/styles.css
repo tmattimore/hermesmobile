@@ -349,6 +349,41 @@ html, body {
 }
 .msg-speak-btn:active { background: var(--bg-subtle); color: var(--accent); }
 
+/* Assistant message actions: Copy · Regenerate · Read aloud */
+.msg-actions { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
+.msg-act {
+  width: 30px; height: 30px; border-radius: 8px;
+  border: none; background: transparent; cursor: pointer;
+  color: var(--text-soft);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.msg-act:active { background: var(--bg-subtle); color: var(--accent); }
+.msg-act.done { color: var(--ok); }
+.msg.assistant:last-child .msg-act,
+.msg.assistant .msg-act:focus-visible { color: var(--text-muted); }
+
+/* Markdown tables: scrollable card so wide tables never break the layout */
+.md .md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 8px 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.md table { border-collapse: collapse; font-size: 13.5px; line-height: 1.4; min-width: 100%; }
+.md th, .md td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  min-width: 90px;
+  max-width: 280px;
+}
+.md th { background: var(--bg-subtle); font-weight: 600; white-space: nowrap; }
+.md tbody tr:last-child td { border-bottom: none; }
+.md tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--bg-subtle) 45%, transparent); }
+
 /* Markdown inside assistant messages */
 .md p { margin: 0 0 10px; }
 .md p:last-child { margin-bottom: 0; }
