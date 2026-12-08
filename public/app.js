@@ -2467,6 +2467,27 @@ function initUI() {
 
   $('btn-new-chat').onclick = startNewChat;
 
+  // Native shell (ios-app): hands-free voice mode runs natively so it survives screen lock.
+  if (window.HERMES_NATIVE?.voice && window.ReactNativeWebView) {
+    const vb = $('btn-native-voice');
+    vb.classList.remove('hidden');
+    vb.onclick = () => {
+      if (state.activeStoredId) markSeen(state.activeStoredId, Date.now() / 1000);
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'voice.start',
+        storedSessionId: state.activeStoredId || null,
+        cwd: state.activeProject?.primary_path || null,
+        model: state.currentModel || undefined,
+        provider: state.currentProvider || undefined,
+      }));
+    };
+    // Called by the shell when voice mode ends: show the spoken turns as normal chat history.
+    window.hermesNativeVoiceEnded = (storedId) => {
+      scheduleSessionsReload();
+      if (storedId) resumeSession(storedId);
+    };
+  }
+
   const searchInput = $('session-search');
   searchInput.addEventListener('input', () => runSessionSearch(searchInput.value));
   searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchInput.blur(); if (e.key === 'Escape') clearSessionSearch(); });

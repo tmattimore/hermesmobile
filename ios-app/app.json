@@ -1,0 +1,51 @@
+{
+  "expo": {
+    "name": "Hermes",
+    "slug": "hermes-mobile",
+    "scheme": "hermesmobile",
+    "version": "0.1.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "runtimeVersion": { "policy": "appVersion" },
+    "updates": { "checkAutomatically": "ON_LOAD", "fallbackToCacheTimeout": 0 },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "net.mattimore.hermesmobile",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Hermes uses the microphone for voice mode and dictation.",
+        "NSLocalNetworkUsageDescription": "Hermes connects to your Hermes host over Tailscale.",
+        "UIBackgroundModes": ["audio", "remote-notification"],
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "net.mattimore.hermesmobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-dev-client",
+      "expo-notifications",
+      [
+        "react-native-audio-api",
+        {
+          "iosBackgroundMode": true,
+          "iosMicrophonePermission": "Hermes uses the microphone for voice mode and dictation.",
+          "androidForegroundService": true,
+          "androidFSTypes": ["microphone", "mediaPlayback"],
+          "androidPermissions": ["android.permission.RECORD_AUDIO", "android.permission.MODIFY_AUDIO_SETTINGS"]
+        }
+      ]
+    ],
+    "extra": {
+      "hermesUrl": "https://tm-studio.tail68ea16.ts.net:8444/"
+    }
+  }
+}
