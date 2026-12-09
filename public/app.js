@@ -1381,7 +1381,7 @@ async function ensureSession() {
   if (state.activeSessionId) return state.activeSessionId;
   const cwd = state.activeProject?.primary_path || '';
   const params = {
-    source: 'local',
+    source: 'gui',
     model: state.currentModel,
     provider: state.currentProvider,
   };

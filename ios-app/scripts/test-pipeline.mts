@@ -24,7 +24,7 @@ const wav = readFileSync(wavPath);
 const { transcript } = await client.transcribe('data:audio/wav;base64,' + wav.toString('base64'));
 console.log(ms(), 'STT:', JSON.stringify(transcript));
 
-const params: Record<string, any> = { source: 'local' };
+const params: Record<string, any> = { source: 'gui' };
 if (model) params.model = model;
 if (provider) params.provider = provider;
 const created = await client.rpc('session.create', params);

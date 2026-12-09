@@ -120,7 +120,7 @@ function VoiceScreen({ request, onClose }: { request: VoiceRequest; onClose: (st
         const res = await client.rpc('session.resume', { session_id: storedIdRef.current, omit_messages: true });
         return res.session_id as string;
       }
-      const params: Record<string, any> = { source: 'local' };
+      const params: Record<string, any> = { source: 'gui' };
       if (request.cwd) params.cwd = request.cwd;
       if (request.model) params.model = request.model;
       if (request.provider) params.provider = request.provider;
