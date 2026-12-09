@@ -90,10 +90,35 @@ function renderMarkdown(raw) {
 
   // Extract markdown links before inline emphasis so URLs containing * or _ aren't mangled
   const links = [];
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => {
+  const stashLink = (href, label) => {
     const idx = links.length;
     links.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
     return `\u0000LINK${idx}\u0000`;
+  };
+  // Trailing punctuation usually belongs to the sentence, not the URL.
+  const splitTrail = (url) => {
+    let u = url, trail = '';
+    for (;;) {
+      const m = u.match(/(?:[.,;:!?'"*~]|&quot;|&gt;)$/);
+      if (m) { trail = m[0] + trail; u = u.slice(0, -m[0].length); continue; }
+      // Drop an unbalanced closing paren: "(see https://x.com/a)" → link stops before ")"
+      if (u.endsWith(')') && (u.match(/\(/g) || []).length < (u.match(/\)/g) || []).length) {
+        trail = ')' + trail; u = u.slice(0, -1); continue;
+      }
+      return [u, trail];
+    }
+  };
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => stashLink(href, label));
+  // <https://…> autolinks (already HTML-escaped)
+  text = text.replace(/&lt;(https?:\/\/[^\s]+?)&gt;/g, (_, href) => stashLink(href, href));
+  // `https://…` — a URL alone in inline code is still something you want to tap
+  text = text.replace(/`(https?:\/\/[^\s`]+)`/g, (_, href) => stashLink(href, `<code>${href}</code>`));
+  // Bare URLs and www. hosts
+  text = text.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.)[^\s<\u0000]+)/g, (_, pre, url) => {
+    const [u, trail] = splitTrail(url);
+    if (!u || /^(https?:\/\/|www\.)$/.test(u)) return pre + url;
+    const href = u.startsWith('www.') ? `https://${u}` : u;
+    return pre + stashLink(href, u) + trail;
   });
 
   // Inline code

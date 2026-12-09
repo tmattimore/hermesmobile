@@ -2,7 +2,7 @@
 // plus a native voice mode that keeps running with the screen locked.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, Pressable, StyleSheet, Text, View, ScrollView, useColorScheme } from 'react-native';
+import { Animated, Easing, Linking, Pressable, StyleSheet, Text, View, ScrollView, useColorScheme } from 'react-native';
 import { SafeAreaView, SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
@@ -52,6 +52,22 @@ function Shell() {
     }
   }, []);
 
+  // Keep the Hermes app inside the WebView; open every other link (incl. target=_blank) in Safari.
+  const hermesOrigin = useMemo(() => new URL(HERMES_URL).origin, []);
+  const isInternal = useCallback((url: string) => {
+    if (url.startsWith('about:') || url.startsWith('blob:') || url.startsWith('data:')) return true;
+    try { return new URL(url).origin === hermesOrigin; } catch { return false; }
+  }, [hermesOrigin]);
+  const onShouldStart = useCallback((req: { url: string; isTopFrame?: boolean }) => {
+    if (req.isTopFrame === false || isInternal(req.url)) return true;
+    Linking.openURL(req.url).catch(() => {});
+    return false;
+  }, [isInternal]);
+  const onOpenWindow = useCallback((e: any) => {
+    const url = e?.nativeEvent?.targetUrl;
+    if (url) Linking.openURL(url).catch(() => {});
+  }, []);
+
   const closeVoice = useCallback((storedSessionId: string | null) => {
     setVoiceReq(null);
     // Re-open the session in the web UI so the spoken turns show up as normal chat history.
@@ -70,6 +86,10 @@ function Shell() {
         source={{ uri: HERMES_URL }}
         injectedJavaScriptBeforeContentLoaded={INJECT_BEFORE}
         onMessage={onMessage}
+        onShouldStartLoadWithRequest={onShouldStart}
+        onOpenWindow={onOpenWindow}
+        setSupportMultipleWindows
+        originWhitelist={['https://*', 'http://*', 'about:*', 'blob:*', 'data:*']}
         allowsInlineMediaPlayback
         mediaPlaybackRequiresUserAction={false}
         mediaCapturePermissionGrantType="grant"
@@ -78,7 +98,6 @@ function Shell() {
         hideKeyboardAccessoryView
         pullToRefreshEnabled
         sharedCookiesEnabled
-        setSupportMultipleWindows={false}
         style={styles.web}
       />
       {voiceReq && <VoiceScreen request={voiceReq} onClose={closeVoice} />}
