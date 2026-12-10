@@ -80,6 +80,29 @@ setDailyCheckbox({ file: rel, line: 4, text: '- [ ] Alpha task one' }, true);
 check('mode preserved', (fs.statSync(abs).mode & 0o777) === 0o640);
 check('no temp files left', fs.readdirSync(path.join(vault, 'daily-notes')).length === 1);
 
+// 9. concurrent edit between read and write → throws 409, keeps concurrent edit, leaves no temp files in vault
+fs.writeFileSync(abs, original);
+const concurrentEdit = original + '- [ ] Added concurrently in Obsidian\n';
+threw = false;
+let errCode = null;
+try {
+  setDailyCheckbox(
+    { file: rel, line: 4, text: '- [ ] Alpha task one' },
+    true,
+    {
+      _beforeCommit: () => {
+        fs.writeFileSync(abs, concurrentEdit);
+      },
+    },
+  );
+} catch (e) {
+  threw = true;
+  errCode = e?.statusCode || e?.code;
+}
+check('concurrent edit aborts with conflict', threw && (errCode === 409 || errCode === 'CONFLICT'));
+check('concurrent edit preserved (never rolled back to stale before)', fs.readFileSync(abs, 'utf8') === concurrentEdit);
+check('no temp files left in vault dir after conflict', fs.readdirSync(path.join(vault, 'daily-notes')).length === 1);
+
 fs.rmSync(vault, { recursive: true, force: true });
 console.log(fail ? `${fail} failed` : 'all passed');
 process.exit(fail ? 1 : 0);

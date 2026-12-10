@@ -1,39 +1,62 @@
 // Minimal PCM → 16-bit mono WAV → base64 data URL, for /api/audio/transcribe.
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_LUT = new Int16Array(128).fill(-1);
+for (let i = 0; i < B64.length; i++) B64_LUT[B64.charCodeAt(i)] = i;
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  let out = '';
+  const len = bytes.length;
+  if (len === 0) return '';
+  // Build chunks of base64 characters to avoid ~320k string concatenations on the JS thread.
+  const CHUNK_TRIPLETS = 1024; // 3072 input bytes → 4096 output chars per chunk
+  const chunks: string[] = [];
+  const charCodes = new Array<number>(CHUNK_TRIPLETS * 4);
   let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63];
+  while (i + 2 < len) {
+    let outIdx = 0;
+    const end = Math.min(len - 2, i + CHUNK_TRIPLETS * 3);
+    for (; i < end; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      charCodes[outIdx++] = B64.charCodeAt((n >> 18) & 63);
+      charCodes[outIdx++] = B64.charCodeAt((n >> 12) & 63);
+      charCodes[outIdx++] = B64.charCodeAt((n >> 6) & 63);
+      charCodes[outIdx++] = B64.charCodeAt(n & 63);
+    }
+    chunks.push(String.fromCharCode(...(outIdx === charCodes.length ? charCodes : charCodes.slice(0, outIdx))));
   }
-  const rest = bytes.length - i;
+  const rest = len - i;
   if (rest === 1) {
     const n = bytes[i] << 16;
-    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + '==';
+    chunks.push(B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + '==');
   } else if (rest === 2) {
     const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + '=';
+    chunks.push(B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + '=');
   }
-  return out;
+  return chunks.join('');
 }
 
 export function base64ToArrayBuffer(b64: string): ArrayBuffer {
-  const clean = b64.replace(/[^A-Za-z0-9+/]/g, '');
-  const len = Math.floor((clean.length * 3) / 4);
+  // Single pass using 128-entry lookup table (skips whitespace / padding / non-base64 chars).
+  let validCount = 0;
+  for (let i = 0; i < b64.length; i++) {
+    const code = b64.charCodeAt(i);
+    if (code < 128 && B64_LUT[code] >= 0) validCount++;
+  }
+  const len = (validCount * 3) >> 2;
   const bytes = new Uint8Array(len);
   let p = 0;
-  for (let i = 0; i < clean.length; i += 4) {
-    const a = B64.indexOf(clean[i]);
-    const b = B64.indexOf(clean[i + 1]);
-    const c = i + 2 < clean.length ? B64.indexOf(clean[i + 2]) : 0;
-    const d = i + 3 < clean.length ? B64.indexOf(clean[i + 3]) : 0;
-    const n = (a << 18) | (b << 12) | (c << 6) | d;
-    if (p < len) bytes[p++] = (n >> 16) & 255;
-    if (p < len) bytes[p++] = (n >> 8) & 255;
-    if (p < len) bytes[p++] = n & 255;
+  let acc = 0;
+  let bits = 0;
+  for (let i = 0; i < b64.length && p < len; i++) {
+    const code = b64.charCodeAt(i);
+    const val = code < 128 ? B64_LUT[code] : -1;
+    if (val < 0) continue;
+    acc = (acc << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[p++] = (acc >> bits) & 255;
+    }
   }
   return bytes.buffer;
 }

@@ -52,21 +52,29 @@ function Shell() {
     }
   }, []);
 
-  // Keep the Hermes app inside the WebView; open every other link (incl. target=_blank) in Safari.
+  // Keep the Hermes app inside the WebView; open allowed external links (incl. target=_blank) in Safari/Mail/Phone.
   const hermesOrigin = useMemo(() => new URL(HERMES_URL).origin, []);
   const isInternal = useCallback((url: string) => {
     if (url.startsWith('about:') || url.startsWith('blob:') || url.startsWith('data:')) return true;
     try { return new URL(url).origin === hermesOrigin; } catch { return false; }
   }, [hermesOrigin]);
+  const isAllowedExternalUrl = useCallback((url: string) => {
+    try {
+      const proto = new URL(url).protocol.toLowerCase();
+      return proto === 'http:' || proto === 'https:' || proto === 'mailto:' || proto === 'tel:';
+    } catch {
+      return false;
+    }
+  }, []);
   const onShouldStart = useCallback((req: { url: string; isTopFrame?: boolean }) => {
     if (req.isTopFrame === false || isInternal(req.url)) return true;
-    Linking.openURL(req.url).catch(() => {});
+    if (isAllowedExternalUrl(req.url)) Linking.openURL(req.url).catch(() => {});
     return false;
-  }, [isInternal]);
+  }, [isInternal, isAllowedExternalUrl]);
   const onOpenWindow = useCallback((e: any) => {
     const url = e?.nativeEvent?.targetUrl;
-    if (url) Linking.openURL(url).catch(() => {});
-  }, []);
+    if (url && isAllowedExternalUrl(url)) Linking.openURL(url).catch(() => {});
+  }, [isAllowedExternalUrl]);
 
   const closeVoice = useCallback((storedSessionId: string | null) => {
     setVoiceReq(null);
@@ -118,6 +126,7 @@ const PHASE_LABEL: Record<VoicePhase, string> = {
 function VoiceScreen({ request, onClose }: { request: VoiceRequest; onClose: (storedId: string | null) => void }) {
   const client = useMemo(makeClient, []);
   const storedIdRef = useRef<string | null>(request.storedSessionId || null);
+  const closedRef = useRef(false);
   const [phase, setPhase] = useState<VoicePhase>('idle');
   const [userText, setUserText] = useState('');
   const [replyText, setReplyText] = useState('');
@@ -125,6 +134,12 @@ function VoiceScreen({ request, onClose }: { request: VoiceRequest; onClose: (st
   const level = useRef(new Animated.Value(0)).current;
   const pulse = useRef(new Animated.Value(0)).current;
   const engineRef = useRef<VoiceEngine | null>(null);
+
+  const finishClose = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    onClose(storedIdRef.current);
+  }, [onClose]);
 
   useEffect(() => {
     const loop = Animated.loop(Animated.timing(pulse, { toValue: 1, duration: 1600, easing: Easing.inOut(Easing.ease), useNativeDriver: true }));
@@ -153,14 +168,14 @@ function VoiceScreen({ request, onClose }: { request: VoiceRequest; onClose: (st
       if (u.level != null) Animated.timing(level, { toValue: Math.min(1, u.level * 12), duration: 90, useNativeDriver: true }).start();
       if (u.userText != null) { setUserText(u.userText); setReplyText(''); }
       if (u.replyText != null) setReplyText(u.replyText);
-      if (u.error) setError(u.error);
-      if (u.phase === 'idle' && engineRef.current && !engineRef.current.active) onClose(storedIdRef.current);
+      if (u.error !== undefined) setError(u.error);
+      if (u.phase === 'idle' && engineRef.current && !engineRef.current.active) finishClose();
     };
     (async () => {
       try {
         await client.connect();
-        // Approvals aren't voice-friendly yet: deny so the agent explains instead of hanging.
-        client.onRequest(() => ({ approved: false, reason: 'Voice mode: approve on screen' }));
+        // Approvals aren't voice-friendly yet: deny with gateway's `{ choice: 'deny' }` schema so the agent explains instead of hanging.
+        client.onRequest(() => ({ choice: 'deny' }));
         const engine = new VoiceEngine(client, getSessionId, onUpdate);
         engineRef.current = engine;
         await engine.start();
@@ -176,12 +191,12 @@ function VoiceScreen({ request, onClose }: { request: VoiceRequest; onClose: (st
       engineRef.current?.stop();
       client.close();
     };
-  }, [client, request, level, onClose]);
+  }, [client, request, level, finishClose]);
 
   const end = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     await engineRef.current?.stop();
-    onClose(storedIdRef.current);
+    finishClose();
   };
 
   const scale = Animated.add(

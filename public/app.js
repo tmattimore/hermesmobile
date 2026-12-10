@@ -34,15 +34,18 @@ const state = {
   streamTools: new Map(),
   streamRenderRaf: null,
   resumeReqSeq: 0,
+  sessionGen: 0,
   serverRequests: [],
 
   // Desktop-parity busy handling: sends during a live turn queue here; each can be steered in.
-  queue: [],                 // [{ id, text, attachments }]
+  queue: [],                 // [{ id, text, attachments, steering?: boolean }]
   stopRequested: false,      // Stop pauses auto-drain of the queue
   steeredThisTurn: false,
-  bgSessions: new Map(),     // runtime sid -> { storedId, closeTimer } — turns left running on the host
+  bgSessions: new Map(),     // runtime sid -> { storedId, closeTimer, done? } — turns left running on the host
+  lastBgStoredIds: new Set(), // storedIds that were running in bgSessions before WS disconnect
   seen: {},                  // storedId -> last_active (s) when this phone last looked at it
   favExtra: new Map(),       // favorited sessions that fell outside the recent listing
+  lastSearchQuery: '',
 
   voiceReadAloud: localStorage.getItem('hm_voice_read_aloud') === '1',
   audioPlayer: null,
@@ -78,7 +81,7 @@ function escapeHtml(str) {
 
 function renderMarkdown(raw) {
   const src = String(raw || '');
-  // Extract fenced code blocks first so inline rules don't touch them
+  // Extract fenced code blocks first so inline/table rules don't touch them
   const blocks = [];
   let text = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
@@ -86,15 +89,6 @@ function renderMarkdown(raw) {
     return `\u0000BLOCK${idx}\u0000`;
   });
 
-  text = escapeHtml(text);
-
-  // Extract markdown links before inline emphasis so URLs containing * or _ aren't mangled
-  const links = [];
-  const stashLink = (href, label) => {
-    const idx = links.length;
-    links.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-    return `\u0000LINK${idx}\u0000`;
-  };
   // Trailing punctuation usually belongs to the sentence, not the URL.
   const splitTrail = (url) => {
     let u = url, trail = '';
@@ -108,28 +102,107 @@ function renderMarkdown(raw) {
       return [u, trail];
     }
   };
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => stashLink(href, label));
-  // <https://…> autolinks (already HTML-escaped)
-  text = text.replace(/&lt;(https?:\/\/[^\s]+?)&gt;/g, (_, href) => stashLink(href, href));
-  // `https://…` — a URL alone in inline code is still something you want to tap
-  text = text.replace(/`(https?:\/\/[^\s`]+)`/g, (_, href) => stashLink(href, `<code>${href}</code>`));
-  // Bare URLs and www. hosts
-  text = text.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.)[^\s<\u0000]+)/g, (_, pre, url) => {
-    const [u, trail] = splitTrail(url);
-    if (!u || /^(https?:\/\/|www\.)$/.test(u)) return pre + url;
-    const href = u.startsWith('www.') ? `https://${u}` : u;
-    return pre + stashLink(href, u) + trail;
-  });
 
-  // Inline code
-  text = text.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-  // Bold & italic
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-  // Restore links
-  text = text.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => links[Number(idx)] || '');
+  // Format inline emphasis (bold/italic) — safe to run on link labels and normal prose.
+  const formatEmphasis = (s) => s
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
 
-  // Line-by-line block formatting
+  // Replace markdown links `[label](href)` supporting balanced parentheses inside URLs (e.g. Wikipedia links)
+  // and http:/https:/mailto:/tel: schemes, formatting emphasis inside labels.
+  const replaceMarkdownLinks = (input, stashLink) => {
+    let out = '';
+    let i = 0;
+    while (i < input.length) {
+      const openBracket = input.indexOf('[', i);
+      if (openBracket < 0) { out += input.slice(i); break; }
+      const closeBracket = input.indexOf(']', openBracket + 1);
+      if (closeBracket < 0 || input[closeBracket + 1] !== '(') {
+        out += input.slice(i, openBracket + 1);
+        i = openBracket + 1;
+        continue;
+      }
+      const label = input.slice(openBracket + 1, closeBracket);
+      if (label.includes('\n')) {
+        out += input.slice(i, openBracket + 1);
+        i = openBracket + 1;
+        continue;
+      }
+      // Scan balanced parens for the URL
+      let p = closeBracket + 2;
+      let depth = 1;
+      let valid = true;
+      while (p < input.length && depth > 0) {
+        const ch = input[p];
+        if (ch === '\n' || /\s/.test(ch)) { valid = false; break; }
+        if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+        if (depth > 0) p++;
+      }
+      if (!valid || depth !== 0) {
+        out += input.slice(i, openBracket + 1);
+        i = openBracket + 1;
+        continue;
+      }
+      const href = input.slice(closeBracket + 2, p);
+      if (/^(?:https?:\/\/|mailto:|tel:)/i.test(href)) {
+        out += input.slice(i, openBracket) + stashLink(href, formatEmphasis(label));
+        i = p + 1;
+      } else {
+        out += input.slice(i, openBracket + 1);
+        i = openBracket + 1;
+      }
+    }
+    return out;
+  };
+
+  // Run inline markdown formatting on an already HTML-escaped fragment (line or table cell).
+  const formatInline = (escaped) => {
+    let s = escaped;
+    const links = [];
+    const codeSpans = [];
+    const stashLink = (href, label) => {
+      const idx = links.length;
+      const isWeb = /^https?:\/\//i.test(href);
+      const attrs = isWeb ? ' target="_blank" rel="noopener noreferrer"' : '';
+      links.push(`<a href="${href}"${attrs}>${label}</a>`);
+      return `\u0000LINK${idx}\u0000`;
+    };
+    const stashCode = (html) => {
+      const idx = codeSpans.length;
+      codeSpans.push(html);
+      return `\u0000CODE${idx}\u0000`;
+    };
+
+    // 1. Markdown links [label](url) with balanced parens and emphasis in label
+    s = replaceMarkdownLinks(s, stashLink);
+    // 2. <https://…>, <mailto:…>, <tel:…> autolinks (already HTML-escaped)
+    s = s.replace(/&lt;((?:https?:\/\/|mailto:|tel:)[^\s]+?)&gt;/gi, (_, href) => stashLink(href, href));
+    // 3. Inline code: if the entire span is a URL, make it a clickable code link; otherwise stash so emphasis/linkify skip it
+    s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
+      if (/^(?:https?:\/\/|mailto:|tel:)[^\s`]+$/i.test(inner)) {
+        return stashLink(inner, `<code>${inner}</code>`);
+      }
+      return stashCode(`<code>${inner}</code>`);
+    });
+    // 4. Bare URLs, www. hosts, mailto:, and tel:
+    s = s.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.|mailto:|tel:)[^\s<\u0000]+)/gi, (_, pre, url) => {
+      const [u, trail] = splitTrail(url);
+      if (!u || /^(?:https?:\/\/|www\.|mailto:|tel:)$/i.test(u)) return pre + url;
+      const href = /^www\./i.test(u) ? `https://${u}` : u;
+      return pre + stashLink(href, u) + trail;
+    });
+    // 5. Bold & italic
+    s = formatEmphasis(s);
+    // 6. Restore stashed inline code and links
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || '');
+    s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => links[Number(idx)] || '');
+    return s;
+  };
+
+  // Escape HTML first; split tables BEFORE inline formatting so inline pipes/emphasis inside cells never cross <td> boundaries.
+  text = escapeHtml(text);
+
   const lines = text.split('\n');
   const out = [];
   let inUl = false;
@@ -139,27 +212,85 @@ function renderMarkdown(raw) {
     if (inOl) { out.push('</ol>'); inOl = false; }
   };
 
-  const isTableRow = (l) => /^\s*\|.*\|\s*$/.test(l);
-  const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l) && l.includes('-');
-  const splitCells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+  // Split a GFM table row into cells respecting escaped pipes (\|) and pipes inside inline code spans (`a | b`).
+  const splitCells = (l) => {
+    let s = l.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    let inCode = false;
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (ch === '`') {
+        inCode = !inCode;
+        cur += ch;
+      } else if (!inCode && ch === '\\' && s[k + 1] === '|') {
+        cur += '|';
+        k++;
+      } else if (!inCode && ch === '|') {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+
+  // GFM table separator: optional outer pipes, >=1 dash per column, optional alignment colons (:---, :---:, ---:)
+  const isTableSep = (l) => {
+    const t = l.trim();
+    if (!t.includes('|') || !t.includes('-')) return false;
+    const cells = splitCells(t);
+    if (cells.length === 0) return false;
+    return cells.every((c) => /^:?-{1,}:?$/.test(c));
+  };
+  const parseAligns = (l) => splitCells(l).map((c) => {
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return '';
+  });
+  const isOuterPipeRow = (l) => /^\s*\|.*\|\s*$/.test(l);
+  const hasUnescapedPipe = (l) => {
+    let inCode = false;
+    for (let k = 0; k < l.length; k++) {
+      if (l[k] === '`') inCode = !inCode;
+      else if (!inCode && l[k] === '\\' && l[k + 1] === '|') k++;
+      else if (!inCode && l[k] === '|') return true;
+    }
+    return false;
+  };
+  const isTableRow = (l, allowNoOuterPipes = false) => {
+    if (!l || !l.trim() || /^\u0000BLOCK\d+\u0000$/.test(l.trim())) return false;
+    return allowNoOuterPipes ? hasUnescapedPipe(l) : isOuterPipeRow(l);
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    // GFM tables (header + separator), or a bare run of ≥2 pipe rows the model emitted without one.
-    if (isTableRow(line) && i + 1 < lines.length && (isTableSep(lines[i + 1]) || isTableRow(lines[i + 1]))) {
+    const hasGfmHeader = i + 1 < lines.length && isTableSep(lines[i + 1]) && isTableRow(line, true);
+    const hasBarePipeRun = !hasGfmHeader && isOuterPipeRow(line) && i + 1 < lines.length && isOuterPipeRow(lines[i + 1]);
+    if (hasGfmHeader || hasBarePipeRun) {
       closeLists();
-      const hasHeader = isTableSep(lines[i + 1]);
+      const aligns = hasGfmHeader ? parseAligns(lines[i + 1]) : [];
       const rows = [];
       let j = i;
-      if (hasHeader) { rows.push(splitCells(lines[i])); j = i + 2; }
-      while (j < lines.length && (isTableRow(lines[j]) || (isTableSep(lines[j]) && !hasHeader))) {
+      if (hasGfmHeader) { rows.push(splitCells(lines[i])); j = i + 2; }
+      while (j < lines.length && (isTableRow(lines[j], hasGfmHeader) || (isTableSep(lines[j]) && !hasGfmHeader))) {
         if (!isTableSep(lines[j])) rows.push(splitCells(lines[j]));
         j++;
       }
       const cols = Math.max(...rows.map((r) => r.length));
-      const cellRow = (r, tag) => `<tr>${Array.from({ length: cols }, (_, k) => `<${tag}>${r[k] ?? ''}</${tag}>`).join('')}</tr>`;
-      const head = hasHeader ? `<thead>${cellRow(rows[0], 'th')}</thead>` : '';
-      const body = (hasHeader ? rows.slice(1) : rows).map((r) => cellRow(r, 'td')).join('');
+      const cellRow = (r, tag) => `<tr>${Array.from({ length: cols }, (_, k) => {
+        const align = aligns[k] ? ` style="text-align:${aligns[k]}"` : '';
+        return `<${tag}${align}>${formatInline(r[k] ?? '')}</${tag}>`;
+      }).join('')}</tr>`;
+      const head = hasGfmHeader ? `<thead>${cellRow(rows[0], 'th')}</thead>` : '';
+      const body = (hasGfmHeader ? rows.slice(1) : rows).map((r) => cellRow(r, 'td')).join('');
       out.push(`<div class="md-table-wrap"><table>${head}<tbody>${body}</tbody></table></div>`);
       i = j - 1;
       continue;
@@ -169,34 +300,58 @@ function renderMarkdown(raw) {
       out.push(line.trim());
     } else if (/^###\s+(.+)/.test(line)) {
       closeLists();
-      out.push(`<h3>${line.replace(/^###\s+/, '')}</h3>`);
+      out.push(`<h3>${formatInline(line.replace(/^###\s+/, ''))}</h3>`);
     } else if (/^##\s+(.+)/.test(line)) {
       closeLists();
-      out.push(`<h2>${line.replace(/^##\s+/, '')}</h2>`);
+      out.push(`<h2>${formatInline(line.replace(/^##\s+/, ''))}</h2>`);
     } else if (/^#\s+(.+)/.test(line)) {
       closeLists();
-      out.push(`<h1>${line.replace(/^#\s+/, '')}</h1>`);
+      out.push(`<h1>${formatInline(line.replace(/^#\s+/, ''))}</h1>`);
     } else if (/^&gt;\s?(.+)/.test(line)) {
       closeLists();
-      out.push(`<blockquote>${line.replace(/^&gt;\s?/, '')}</blockquote>`);
+      out.push(`<blockquote>${formatInline(line.replace(/^&gt;\s?/, ''))}</blockquote>`);
     } else if (/^[-*]\s+(.+)/.test(line)) {
       if (inOl) { out.push('</ol>'); inOl = false; }
       if (!inUl) { out.push('<ul>'); inUl = true; }
-      out.push(`<li>${line.replace(/^[-*]\s+/, '')}</li>`);
+      out.push(`<li>${formatInline(line.replace(/^[-*]\s+/, ''))}</li>`);
     } else if (/^\d+\.\s+(.+)/.test(line)) {
       if (inUl) { out.push('</ul>'); inUl = false; }
       if (!inOl) { out.push('<ol>'); inOl = true; }
-      out.push(`<li>${line.replace(/^\d+\.\s+/, '')}</li>`);
+      out.push(`<li>${formatInline(line.replace(/^\d+\.\s+/, ''))}</li>`);
     } else if (line.trim() === '') {
       closeLists();
     } else {
       closeLists();
-      out.push(`<p>${line}</p>`);
+      out.push(`<p>${formatInline(line)}</p>`);
     }
   }
   closeLists();
 
   return out.join('\n').replace(/\u0000BLOCK(\d+)\u0000/g, (_, idx) => blocks[Number(idx)] || '');
+}
+
+/** Escape HTML and linkify URLs (http/https/www/mailto/tel) for plain-text user messages. */
+function linkifyPlainText(raw) {
+  const escaped = escapeHtml(raw || '');
+  const splitTrail = (url) => {
+    let u = url, trail = '';
+    for (;;) {
+      const m = u.match(/(?:[.,;:!?'"*~]|&quot;|&gt;)$/);
+      if (m) { trail = m[0] + trail; u = u.slice(0, -m[0].length); continue; }
+      if (u.endsWith(')') && (u.match(/\(/g) || []).length < (u.match(/\)/g) || []).length) {
+        trail = ')' + trail; u = u.slice(0, -1); continue;
+      }
+      return [u, trail];
+    }
+  };
+  return escaped.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.|mailto:|tel:)[^\s<]+)/gi, (_, pre, url) => {
+    const [u, trail] = splitTrail(url);
+    if (!u || /^(?:https?:\/\/|www\.|mailto:|tel:)$/i.test(u)) return pre + url;
+    const href = /^www\./i.test(u) ? `https://${u}` : u;
+    const isWeb = /^https?:\/\//i.test(href);
+    const attrs = isWeb ? ' target="_blank" rel="noopener noreferrer"' : '';
+    return `${pre}<a href="${href}"${attrs}>${u}</a>${trail}`;
+  });
 }
 
 function isNearBottom(threshold = 90) {
@@ -238,10 +393,23 @@ function resetStream(reason = '') {
   updateSendButtons();
 }
 
-function clearServerRequests(sendDeny = false) {
-  const items = state.serverRequests.splice(0);
+function clearServerRequests(sendDeny = false, sessionId = null) {
+  let removed;
+  if (sessionId) {
+    // Only clear/deny requests belonging to the session being closed; preserve requests for other sessions.
+    removed = [];
+    const kept = [];
+    for (const item of state.serverRequests) {
+      const reqSid = item.msg?.params?.session_id || item.sessionId || null;
+      if (reqSid === sessionId) removed.push(item);
+      else kept.push(item);
+    }
+    state.serverRequests = kept;
+  } else {
+    removed = state.serverRequests.splice(0);
+  }
   if (sendDeny) {
-    for (const item of items) {
+    for (const item of removed) {
       try {
         if (item.ws && item.ws.readyState === WebSocket.OPEN) {
           item.ws.send(JSON.stringify({ jsonrpc: '2.0', id: item.msg.id, result: { choice: 'deny' } }));
@@ -249,7 +417,8 @@ function clearServerRequests(sendDeny = false) {
       } catch {}
     }
   }
-  $('action-banner')?.classList.add('hidden');
+  if (state.serverRequests.length > 0) renderNextServerRequest();
+  else $('action-banner')?.classList.add('hidden');
 }
 
 // ── JSON-RPC over WebSocket ───────────────────────────────────────────
@@ -302,6 +471,23 @@ function connectWS() {
           state.activeSessionId = null;
         }
       }
+      // Re-attach any background-running sessions so their spinners & completion toasts survive reconnects.
+      const prevBgIds = [...state.lastBgStoredIds].filter((id) => id && id !== state.activeStoredId);
+      state.lastBgStoredIds.clear();
+      if (prevBgIds.length) {
+        await Promise.all(prevBgIds.map(async (storedId) => {
+          try {
+            const res = await rpc('session.resume', { session_id: storedId, lazy: true, omit_messages: true });
+            if (res?.session_id && res.running) {
+              state.bgSessions.set(res.session_id, { storedId, closeTimer: null });
+            } else if (res?.session_id && res.session_id !== state.activeSessionId) {
+              rpc('session.close', { session_id: res.session_id }).catch(() => {});
+            }
+          } catch {}
+        }));
+        renderSessionList();
+        renderProjectLists();
+      }
     } catch (e) {
       console.error('init error', e);
       showToast('Failed to load Hermes state: ' + e.message, 3500);
@@ -341,8 +527,11 @@ function connectWS() {
     if (state.streaming) {
       resetStream('Reconnecting — the turn keeps running on your host…');
     }
-    // Background runtimes were bound to this socket; the host parks them and keeps them running.
-    for (const bg of state.bgSessions.values()) clearTimeout(bg.closeTimer);
+    // Background runtimes were bound to this socket; remember their storedIds so reconnect can re-attach them.
+    for (const bg of state.bgSessions.values()) {
+      clearTimeout(bg.closeTimer);
+      if (bg.storedId && !bg.done) state.lastBgStoredIds.add(bg.storedId);
+    }
     state.bgSessions.clear();
     clearServerRequests(false);
     for (const entry of state.pendingRpc.values()) {
@@ -405,7 +594,8 @@ function selectNoProject(closeDrawer = true) {
   renderProjectLists();
   if (closeDrawer) closeOverlays();
   startNewChat();
-  if (closeDrawer) setTimeout(() => $('prompt-input').focus(), 50);
+  // Focus synchronously inside the user gesture so iOS Safari opens the keyboard.
+  if (closeDrawer) $('prompt-input').focus();
 }
 async function loadProjects() {
   const res = await rpc('projects.list', {});
@@ -562,13 +752,18 @@ function renderHomeProjectSessions() {
         <div class="home-session-title">${escapeHtml(title)}</div>
         <div class="home-session-meta">${s.message_count || 0} msgs${when ? ' · ' + escapeHtml(when) : ''}${s.model ? ' · ' + escapeHtml(s.model) : ''}</div>
       </div>
+      <button class="rename-btn" aria-label="Rename session" title="Rename">✎</button>
       <button class="star-btn${starred ? ' starred' : ''}" aria-label="${starred ? 'Unstar' : 'Star'}" title="${starred ? 'Unstar' : 'Star'}">${starred ? '★' : '☆'}</button>
     `;
     card.querySelector('.nav-item-col').addEventListener('click', () => {
       if (card.dataset.longPressed) { delete card.dataset.longPressed; return; }
       resumeSession(s.id);
     });
-    attachLongPress(card.querySelector('.nav-item-col'), () => { card.dataset.longPressed = '1'; promptRename(s); });
+    attachLongPress(card.querySelector('.nav-item-col'), () => {
+      markLongPressed(card);
+      promptRename(s);
+    });
+    card.querySelector('.rename-btn').addEventListener('click', (e) => { e.stopPropagation(); promptRename(s); });
     card.querySelector('.star-btn').addEventListener('click', (e) => toggleStar(s.id, e));
     box.appendChild(card);
   }
@@ -717,15 +912,15 @@ async function loadSessions() {
     const HIDDEN_SOURCES = new Set(['cron', 'oneshot']);
     state.sessions = (d.sessions || [])
       .filter((s) => !s.hidden && !s.archived && (!HIDDEN_SOURCES.has(s.source) || isStarred(s.id)))
-      .slice(0, 60);
+      .slice(0, 150);
   } catch {
     const res = await rpc('session.list', { limit: 35 });
     state.sessions = res.sessions || [];
   }
   await loadMissingFavorites();
-  // Looking at it right now counts as seen.
+  // Looking at it right now counts as seen (watermark using host timestamp).
   if (state.activeStoredId && document.visibilityState === 'visible') {
-    const cur = state.sessions.find((s) => s.id === state.activeStoredId);
+    const cur = findSessionRow(state.activeStoredId);
     if (cur) markSeen(cur.id, sessionLastActive(cur));
   }
   renderSessionList();
@@ -747,22 +942,42 @@ async function loadSeen() {
 
 let seenFlushTimer = null;
 const seenPending = {};
+function flushSeenNow() {
+  clearTimeout(seenFlushTimer);
+  seenFlushTimer = null;
+  if (Object.keys(seenPending).length === 0) return;
+  const body = { seen: { ...seenPending } };
+  for (const k of Object.keys(seenPending)) delete seenPending[k];
+  fetch('/api/mobile/seen', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+function hostNowSeconds(storedId) {
+  // Prefer the host's own session timestamp when available (avoids phone↔host clock skew).
+  const row = storedId ? findSessionRow(storedId) : null;
+  const rowTs = sessionLastActive(row);
+  if (rowTs > 0) return rowTs;
+  let maxHost = 0;
+  for (const s of state.sessions) {
+    const t = sessionLastActive(s);
+    if (t > maxHost) maxHost = t;
+  }
+  return maxHost > 0 ? maxHost : Date.now() / 1000;
+}
+
 function markSeen(storedId, ts) {
   if (!storedId) return;
-  const v = Number(ts) || Date.now() / 1000;
+  const n = Number(ts);
+  const v = Number.isFinite(n) && n > 0 ? n : hostNowSeconds(storedId);
   if ((state.seen[storedId] || 0) >= v) return;
   state.seen[storedId] = v;
   seenPending[storedId] = v;
   clearTimeout(seenFlushTimer);
-  seenFlushTimer = setTimeout(() => {
-    const body = { seen: { ...seenPending } };
-    for (const k of Object.keys(seenPending)) delete seenPending[k];
-    fetch('/api/mobile/seen', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }).catch(() => {});
-  }, 400);
+  seenFlushTimer = setTimeout(flushSeenNow, 400);
 }
 
 function sessionLastActive(s) {
@@ -824,8 +1039,14 @@ function updateMenuBadge() {
 }
 
 async function loadMissingFavorites() {
-  const missing = Object.keys(state.starred || {}).filter((id) => !state.sessions.some((s) => s.id === id) && !state.favExtra.has(id));
-  await Promise.all(missing.slice(0, 20).map(async (id) => {
+  // Always refresh favorited sessions outside the recent listing so their last_active/title stay current.
+  const starredIds = Object.keys(state.starred || {});
+  const starredSet = new Set(starredIds);
+  for (const id of [...state.favExtra.keys()]) {
+    if (!starredSet.has(id) || state.sessions.some((s) => s.id === id)) state.favExtra.delete(id);
+  }
+  const outside = starredIds.filter((id) => !state.sessions.some((s) => s.id === id));
+  await Promise.all(outside.slice(0, 20).map(async (id) => {
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
       if (!r.ok) return;
@@ -872,10 +1093,16 @@ function sessionRowEl(s, cls = 'nav-item', extraHtml = '') {
     if (row.dataset.longPressed) { delete row.dataset.longPressed; return; }
     resumeSession(s.id);
   });
-  attachLongPress(col, () => { row.dataset.longPressed = '1'; promptRename(s); });
+  attachLongPress(col, () => { markLongPressed(row); promptRename(s); });
   row.querySelector('.rename-btn').addEventListener('click', (e) => { e.stopPropagation(); promptRename(s); });
   row.querySelector('.star-btn').addEventListener('click', (e) => toggleStar(s.id, e));
   return row;
+}
+
+function markLongPressed(el) {
+  el.dataset.longPressed = '1';
+  // Auto-clear so if iOS suppresses the post-prompt click, the next normal tap isn't swallowed.
+  setTimeout(() => { delete el.dataset.longPressed; }, 800);
 }
 
 function attachLongPress(el, fn, ms = 550) {
@@ -909,14 +1136,15 @@ function promptRename(s) {
 async function renameSession(storedId, title) {
   if (!state.connected) { showToast('Not connected'); return; }
   let runtimeSid = null;
-  let temporary = false;
+  let openedTemp = false;
   if (storedId === state.activeStoredId && state.activeSessionId) runtimeSid = state.activeSessionId;
   for (const [sid, bg] of state.bgSessions) if (!runtimeSid && bg.storedId === storedId) runtimeSid = sid;
   try {
     if (!runtimeSid) {
       const res = await rpc('session.resume', { session_id: storedId, lazy: true, omit_messages: true });
       runtimeSid = res.session_id;
-      temporary = !res.running;
+      // Always close the temporary handle we opened (even if running on desktop) unless it became active/bg.
+      openedTemp = Boolean(runtimeSid);
     }
     const r = await rpc('session.title', { session_id: runtimeSid, title });
     const applied = r?.title || title;
@@ -927,12 +1155,15 @@ async function renameSession(storedId, title) {
     renderSessionList();
     renderProjectLists();
     renderHomeProjectSessions();
+    // Refresh active search results if the search panel is currently showing
+    const searchInput = $('session-search');
+    if (searchInput && searchInput.value.trim()) runSessionSearch(searchInput.value);
     showToast(r?.pending ? 'Renamed (saves after first message)' : 'Renamed');
     scheduleSessionsReload();
   } catch (e) {
     showToast('Rename failed: ' + e.message, 3500);
   } finally {
-    if (temporary && runtimeSid && runtimeSid !== state.activeSessionId && !state.bgSessions.has(runtimeSid)) {
+    if (openedTemp && runtimeSid && runtimeSid !== state.activeSessionId && !state.bgSessions.has(runtimeSid)) {
       rpc('session.close', { session_id: runtimeSid }).catch(() => {});
     }
   }
@@ -953,7 +1184,24 @@ function knownSessionRows() {
 function snippetHtml(snip) {
   if (!snip) return '';
   const clean = String(snip).replace(/\\+[nrt]/g, ' ').replace(/\\+"/g, '"').replace(/\s+/g, ' ').trim().slice(0, 220);
-  const html = escapeHtml(clean).replace(/&gt;&gt;&gt;/g, '<mark>').replace(/&lt;&lt;&lt;/g, '</mark>');
+  const escaped = escapeHtml(clean);
+  // Balance <mark> tags: only wrap paired >>>...<<< markers so literal >>> in text never leaves an unclosed <mark>.
+  let html = '';
+  let i = 0;
+  while (i < escaped.length) {
+    const open = escaped.indexOf('&gt;&gt;&gt;', i);
+    if (open < 0) {
+      html += escaped.slice(i);
+      break;
+    }
+    const close = escaped.indexOf('&lt;&lt;&lt;', open + 12);
+    if (close < 0) {
+      html += escaped.slice(i);
+      break;
+    }
+    html += escaped.slice(i, open) + '<mark>' + escaped.slice(open + 12, close) + '</mark>';
+    i = close + 12;
+  }
   return `<div class="search-snippet">${html}</div>`;
 }
 
@@ -968,11 +1216,13 @@ function renderSearchResults(q, rows, statusText) {
 function runSessionSearch(raw) {
   const q = raw.trim();
   const searching = q.length > 0;
+  state.lastSearchQuery = q;
   $('search-results').classList.toggle('hidden', !searching);
   $('drawer-sections').classList.toggle('hidden', searching);
   clearTimeout(searchTimer);
-  if (!searching) return;
+  // Always bump searchSeq so any in-flight fetch from a previous query is discarded even when clearing.
   const seq = ++searchSeq;
+  if (!searching) return;
   const needle = q.toLowerCase();
   const local = knownSessionRows()
     .filter((s) => `${s.title || ''} ${s.preview || ''}`.toLowerCase().includes(needle))
@@ -1032,6 +1282,7 @@ function renderSessionList() {
 async function resumeSession(storedId) {
   closeOverlays();
   clearSessionSearch();
+  state.sessionGen++;
   const reqSeq = ++state.resumeReqSeq;
   // Never interrupt: a running turn keeps working on the host in the background.
   parkActiveSession();
@@ -1050,8 +1301,9 @@ async function resumeSession(storedId) {
     adoptBgSession(res.session_id);
     state.activeSessionId = res.session_id;
     state.activeStoredId = res.stored_session_id || storedId;
-    markSeen(storedId, Date.now() / 1000);
-    if (state.activeStoredId !== storedId) markSeen(state.activeStoredId, Date.now() / 1000);
+    const hostTs = Number(res.info?.last_active || res.last_active || 0) || hostNowSeconds(storedId);
+    markSeen(storedId, hostTs);
+    if (state.activeStoredId !== storedId) markSeen(state.activeStoredId, hostTs);
     updateMenuBadge();
     state.sessionHasTurns = (res.messages || []).length > 0;
     if (res.info?.model) {
@@ -1105,6 +1357,7 @@ function renderHistory(messages) {
 }
 
 function startNewChat() {
+  state.sessionGen++;
   state.resumeReqSeq++;
   parkActiveSession();
   state.activeSessionId = null;
@@ -1402,7 +1655,7 @@ async function uploadAndAttachAll(sid, attachments) {
 }
 
 // ── Chat Send & Streaming ─────────────────────────────────────────────
-async function ensureSession() {
+async function ensureSession(expectedGen = state.sessionGen) {
   if (state.activeSessionId) return state.activeSessionId;
   const cwd = state.activeProject?.primary_path || '';
   const params = {
@@ -1412,9 +1665,18 @@ async function ensureSession() {
   };
   if (cwd) params.cwd = cwd;
   const res = await rpc('session.create', params);
+  if (expectedGen !== state.sessionGen) {
+    // User switched sessions while session.create was in flight; don't clobber the active session.
+    if (res?.session_id && state.connected) {
+      rpc('session.close', { session_id: res.session_id }).catch(() => {});
+    }
+    const err = new Error('Session changed while creating chat');
+    err.aborted = true;
+    throw err;
+  }
   state.activeSessionId = res.session_id;
   state.activeStoredId = res.stored_session_id;
-  markSeen(state.activeStoredId, Date.now() / 1000); // start tracking unread for chats begun here
+  markSeen(state.activeStoredId, Number(res.last_active || res.info?.last_active || 0) || hostNowSeconds(state.activeStoredId));
   return state.activeSessionId;
 }
 
@@ -1459,7 +1721,7 @@ function appendMessage(role, text, meta = {}) {
     if (role === 'assistant') {
       bubble.innerHTML = renderMarkdown(text);
     } else {
-      bubble.textContent = text;
+      bubble.innerHTML = linkifyPlainText(text);
     }
     wrap.appendChild(bubble);
   }
@@ -1499,9 +1761,15 @@ function appendMessage(role, text, meta = {}) {
   } else if (role === 'user') {
     wrap.dataset.rawText = text;
     if (meta.rowId != null) wrap.dataset.rowId = String(meta.rowId);
-    // Long-press your own message to copy it.
+    if (Array.isArray(meta.attachments) && meta.attachments.length > 0) {
+      wrap._attachments = meta.attachments;
+    }
+    // Long-press your own message to copy it (only when no link was tapped and no text is selected).
     const bubble = wrap.querySelector('.msg-bubble');
-    if (bubble) attachLongPress(bubble, () => copyMessageText(wrap.dataset.rawText || text));
+    if (bubble) attachLongPress(bubble, () => {
+      if (window.getSelection && String(window.getSelection()).trim()) return;
+      copyMessageText(wrap.dataset.rawText || text);
+    });
   }
 
   $('messages').appendChild(wrap);
@@ -1513,7 +1781,7 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
   const fromComposer = rawText == null;
   const text = (rawText ?? $('prompt-input').value).trim();
   const attachments = presetAttachments ? [...presetAttachments] : [...state.pendingAttachments];
-  if (!text && attachments.length === 0) return;
+  if (!text && attachments.length === 0) return false;
 
   // Unlock shared Audio element on user tap so iOS Safari allows auto-playback after message.complete
   if (state.voiceReadAloud) unlockAudioPlayer();
@@ -1531,8 +1799,9 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
   if (state.streaming) {
     state.queue.push({ id: `q${Date.now()}${Math.random().toString(36).slice(2, 6)}`, text, attachments });
     updateSendButtons();
-    return;
+    return true;
   }
+  const gen = state.sessionGen;
   state.stopRequested = false;
   state.steeredThisTurn = false;
   updateSendButtons();
@@ -1542,6 +1811,7 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
   state.streamBuffer = '';
   state.streamTools.clear();
   state.streamMsgEl = appendMessage('assistant', '', { model: `${providerDisplayName(state.currentProvider)} · ${state.currentModel}` });
+  const assistantMsgEl = state.streamMsgEl;
   const thinkEl = state.streamMsgEl.querySelector('.thinking-line');
   thinkEl.textContent = attachments.length > 0 ? 'Uploading attachments…' : 'Thinking…';
   thinkEl.classList.remove('hidden');
@@ -1549,11 +1819,15 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
   updateSendButtons();
 
   try {
-    const sid = await ensureSession();
+    const sid = await ensureSession(gen);
+    if (gen !== state.sessionGen) {
+      return false;
+    }
     state.streamSessionId = sid;
     let finalPrompt = text;
     if (attachments.length > 0) {
       const refs = await uploadAndAttachAll(sid, attachments);
+      if (gen !== state.sessionGen) return false;
       if (refs.length > 0) {
         finalPrompt = [refs.join(' '), text].filter(Boolean).join('\n');
       }
@@ -1562,11 +1836,22 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
       }
       thinkEl.textContent = 'Thinking…';
     }
+    if (gen !== state.sessionGen) return false;
     state.sessionHasTurns = true;
     const submitRes = await rpc('prompt.submit', { session_id: sid, text: finalPrompt, ...(submitExtra || {}) });
+    if (gen !== state.sessionGen) {
+      // Turn started in the background after the user switched away — track it in bgSessions.
+      if (sid && !state.bgSessions.has(sid)) {
+        state.bgSessions.set(sid, { storedId: submitRes?.stored_session_id || null, closeTimer: null });
+      }
+      return true;
+    }
     if (submitRes?.user_row_id != null && userMsgEl) userMsgEl.dataset.rowId = String(submitRes.user_row_id);
     return true;
   } catch (e) {
+    if (e?.aborted || gen !== state.sessionGen) {
+      return false;
+    }
     // Restore user's text and attachments on send failure so nothing is lost
     if (fromComposer && text && !$('prompt-input').value.trim()) {
       $('prompt-input').value = text;
@@ -1577,7 +1862,16 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
       renderAttachTray();
     }
     userMsgEl?.remove();
-    finishStreamError(e.message);
+    if (submitExtra?.truncate_before_row_id != null) {
+      // Regenerate failure: remove the temporary assistant error bubble instead of leaving it after restored history.
+      if (state.streamMsgEl === assistantMsgEl) {
+        assistantMsgEl?.remove();
+        state.streamMsgEl = null;
+      }
+      finishStreamError(e.message);
+    } else {
+      finishStreamError(e.message);
+    }
     return false;
   }
 }
@@ -1590,13 +1884,15 @@ async function copyMessageText(text, btn) {
     await navigator.clipboard.writeText(value);
     ok = true;
   } catch {
-    // Fallback for contexts where the async clipboard API is blocked.
+    // Fallback for contexts where the async clipboard API is blocked (iOS Safari needs setSelectionRange).
     const ta = document.createElement('textarea');
     ta.value = value;
     ta.setAttribute('readonly', '');
-    ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+    ta.style.cssText = 'position:fixed;top:-1000px;left:-1000px;opacity:0';
     document.body.appendChild(ta);
+    ta.focus();
     ta.select();
+    try { ta.setSelectionRange(0, value.length); } catch {}
     try { ok = document.execCommand('copy'); } catch {}
     ta.remove();
   }
@@ -1608,15 +1904,16 @@ async function copyMessageText(text, btn) {
 }
 
 // Regenerate = desktop's rewind: cut history before the user turn that produced this reply
-// (truncate_before_row_id + confirm_truncate) and resubmit the same text.
+// (truncate_before_row_id + confirm_truncate) and resubmit the same text (keeping attachments if available).
 async function regenerateFrom(assistantEl) {
   if (state.streaming) { showToast('Wait for the current turn or tap Stop first'); return; }
   let userEl = assistantEl.previousElementSibling;
   while (userEl && !userEl.classList.contains('user')) userEl = userEl.previousElementSibling;
   if (!userEl) { showToast('Nothing to regenerate'); return; }
   const text = userEl.dataset.rawText || userEl.querySelector('.msg-bubble')?.textContent || '';
+  const attachments = Array.isArray(userEl._attachments) ? [...userEl._attachments] : [];
   const rowId = Number(userEl.dataset.rowId);
-  if (!text.trim() || !Number.isInteger(rowId)) {
+  if ((!text.trim() && attachments.length === 0) || !Number.isInteger(rowId)) {
     showToast('Can’t regenerate this one yet — reopen the session and try again', 3000);
     return;
   }
@@ -1627,16 +1924,15 @@ async function regenerateFrom(assistantEl) {
   // Rewinding the very first turn empties the transcript; the host needs explicit consent for that too.
   const isFirstTurn = $('messages').querySelector('.msg.user') === userEl;
   removed.forEach((el) => el.remove());
-  const ok = await sendPrompt(text, [], {
+  const ok = await sendPrompt(text, attachments, {
     truncate_before_row_id: rowId,
     confirm_truncate: true,
     ...(isFirstTurn ? { confirm_empty_truncate: true } : {}),
   });
   if (!ok) {
-    // Host refused the rewind (history unchanged) — put the old turn back above the error note.
+    // Host refused the rewind (history unchanged) — restore the old turn cleanly with no leftover error bubble.
     const box = $('messages');
-    const errEl = box.lastElementChild;
-    for (const el of removed) box.insertBefore(el, errEl);
+    for (const el of removed) box.appendChild(el);
   }
 }
 
@@ -1652,6 +1948,15 @@ function beginStreamBubble(sid, label = 'Working…') {
   thinkEl.classList.remove('hidden');
   scrollChatToBottom(true);
   updateSendButtons();
+}
+
+function revokeQueueItemBlobs(item) {
+  for (const a of item?.attachments || []) {
+    if (a?.previewUrl) {
+      try { URL.revokeObjectURL(a.previewUrl); } catch {}
+      state.blobUrls.delete(a.previewUrl);
+    }
+  }
 }
 
 function renderQueue() {
@@ -1672,7 +1977,7 @@ function renderQueue() {
     const preview = item.text || item.attachments.map((a) => a.name).join(', ');
     const attachNote = item.attachments.length ? ` · 📎${item.attachments.length}` : '';
     // Steer only carries text; attachment items wait for their own turn (same as desktop).
-    const canSteer = state.streaming && item.text && item.attachments.length === 0;
+    const canSteer = state.streaming && item.text && item.attachments.length === 0 && !item.steering;
     row.innerHTML = `
       <span class="queue-text">${escapeHtml(preview)}${attachNote}</span>
       ${state.streaming
@@ -1681,7 +1986,8 @@ function renderQueue() {
       <button class="queue-btn remove" aria-label="Remove from queue">✕</button>`;
     row.querySelector('.steer')?.addEventListener('click', () => steerQueued(item.id));
     row.querySelector('.remove').addEventListener('click', () => {
-      state.queue = state.queue.filter((q) => q.id !== item.id);
+      const removed = takeQueued(item.id);
+      if (removed) revokeQueueItemBlobs(removed);
       renderQueue();
     });
     box.appendChild(row);
@@ -1689,14 +1995,17 @@ function renderQueue() {
 }
 
 function takeQueued(id) {
-  const item = state.queue.find((q) => q.id === id);
-  if (item) state.queue = state.queue.filter((q) => q.id !== id);
+  const idx = state.queue.findIndex((q) => q.id === id);
+  if (idx < 0) return null;
+  const [item] = state.queue.splice(idx, 1);
   return item;
 }
 
 async function steerQueued(id) {
-  const item = state.queue.find((q) => q.id === id);
-  if (!item) return;
+  const idx = state.queue.findIndex((q) => q.id === id);
+  if (idx < 0) return;
+  const item = state.queue[idx];
+  if (item.steering) return;
   if (!state.streaming) {
     takeQueued(id);
     renderQueue();
@@ -1705,10 +2014,25 @@ async function steerQueued(id) {
   }
   const sid = state.streamSessionId || state.activeSessionId;
   if (!sid) return;
+  // Claim the item BEFORE awaiting session.redirect so drainQueue cannot send a duplicate if message.complete arrives mid-flight.
+  item.steering = true;
+  renderQueue();
+  const gen = state.sessionGen;
   try {
     const res = await rpc('session.redirect', { session_id: sid, text: item.text });
     if (res?.status !== 'redirected' && res?.status !== 'queued') throw new Error(res?.status || 'rejected');
     takeQueued(id);
+    if (gen !== state.sessionGen) {
+      renderQueue();
+      return;
+    }
+    // If the turn already finished while redirect was in flight, the host keeps a 'queued' correction
+    // durably and runs it on its own drain — sending it again here would run it twice.
+    if (!state.streaming && res?.status === 'queued') {
+      showToast('Queued — runs next on your host');
+      renderQueue();
+      return;
+    }
     // Seal the partial reply, show the correction, and stream the redirected turn into a fresh bubble.
     if (state.streamMsgEl) {
       if (state.streamRenderRaf) { cancelAnimationFrame(state.streamRenderRaf); state.streamRenderRaf = null; }
@@ -1717,13 +2041,15 @@ async function steerQueued(id) {
       state.streamMsgEl.querySelector('.thinking-line')?.classList.add('hidden');
       if (!state.streamBuffer.trim() && !state.streamMsgEl.querySelector('.tool-pill')) state.streamMsgEl.remove();
     }
-    appendMessage('user', item.text);
+    appendMessage('user', item.text, { rowId: res?.user_row_id ?? null });
     state.steeredThisTurn = true;
     beginStreamBubble(sid, 'Steering…');
     showToast(res.status === 'queued' ? 'Steer queued for next step' : 'Steered');
   } catch (e) {
-    // Turn ended or agent can't redirect right now — leave it queued so it still runs next.
+    // Turn ended or agent can't redirect right now — release claim so it stays queued and runs next.
+    item.steering = false;
     showToast('Couldn’t steer — it’ll run after this turn');
+    if (!state.streaming && !state.stopRequested) setTimeout(drainQueue, 0);
   }
   renderQueue();
 }
@@ -1733,17 +2059,24 @@ function drainQueue() {
     renderQueue();
     return;
   }
-  const next = state.queue.shift();
+  // Skip items currently claimed by an in-flight steerQueued() call.
+  const idx = state.queue.findIndex((q) => !q.steering);
+  if (idx < 0) {
+    renderQueue();
+    return;
+  }
+  const [next] = state.queue.splice(idx, 1);
   renderQueue();
   sendPrompt(next.text, next.attachments);
 }
 
 // Hand any client-side queue to the host so it keeps running without this tab.
-async function flushQueueToServer(sid) {
+// Only removes each item AFTER the server acknowledges it; unsent items remain in state.queue.
+async function flushQueueToServer(sid, clearLocalOnFinish = false) {
   if (!sid || !state.connected || state.queue.length === 0) return;
-  const items = state.queue.splice(0);
-  renderQueue();
-  for (const item of items) {
+  const snapshot = [...state.queue];
+  for (const item of snapshot) {
+    if (!state.connected) break;
     try {
       let finalPrompt = item.text;
       if (item.attachments.length) {
@@ -1751,9 +2084,17 @@ async function flushQueueToServer(sid) {
         finalPrompt = [refs.join(' '), item.text].filter(Boolean).join('\n') || 'Please inspect the attached image(s)/file(s).';
       }
       await rpc('prompt.submit', { session_id: sid, text: finalPrompt, queued: true });
+      // Server acked: remove only this item from state.queue.
+      takeQueued(item.id);
+      renderQueue();
     } catch (e) {
       console.warn('queue flush failed', e);
+      break;
     }
+  }
+  if (clearLocalOnFinish) {
+    for (const leftover of state.queue.splice(0)) revokeQueueItemBlobs(leftover);
+    renderQueue();
   }
 }
 
@@ -1762,16 +2103,21 @@ function parkActiveSession() {
   const sid = state.activeSessionId;
   const running = state.streaming && sid;
   // Leaving = "last looked at now"; anything the turn writes after this shows as unread.
-  if (state.activeStoredId) markSeen(state.activeStoredId, Date.now() / 1000);
-  if (sid && state.queue.length) flushQueueToServer(sid);
-  state.queue = [];
+  if (state.activeStoredId) markSeen(state.activeStoredId, hostNowSeconds(state.activeStoredId));
+  if (sid && state.queue.length) {
+    // Hand queued follow-ups to the host for this departing session; clear local queue only after handing off.
+    flushQueueToServer(sid, true);
+  } else {
+    for (const q of state.queue.splice(0)) revokeQueueItemBlobs(q);
+  }
   state.stopRequested = false;
   resetStream();
   if (!sid || !state.connected) return;
   if (running) {
     state.bgSessions.set(sid, { storedId: state.activeStoredId, closeTimer: null });
   } else {
-    clearServerRequests(true);
+    // Only deny/clear server requests belonging to the session being closed (never other background sessions).
+    clearServerRequests(true, sid);
     rpc('session.close', { session_id: sid }).catch(() => {});
   }
 }
@@ -1944,8 +2290,13 @@ function handleGatewayEvent(ev) {
     return;
   }
 
-  if (type === 'error') {
-    finishStreamError(payload?.message || payload?.error || 'Agent error');
+  if (type === 'error' || type === 'turn.interrupted' || type === 'session.interrupted' || type === 'message.aborted') {
+    if (type === 'error') {
+      finishStreamError(payload?.message || payload?.error || 'Agent error');
+    } else {
+      resetStream();
+      setTimeout(drainQueue, 0);
+    }
   }
 }
 
@@ -1967,6 +2318,20 @@ function finishStreamError(errText) {
   updateSendButtons();
 }
 
+function sessionLabelForRuntimeId(runtimeSid) {
+  if (!runtimeSid) return '';
+  if (runtimeSid === state.activeSessionId) {
+    const s = state.activeStoredId ? findSessionRow(state.activeStoredId) : null;
+    return s?.title || s?.preview || 'Current chat';
+  }
+  const bg = state.bgSessions.get(runtimeSid);
+  if (bg?.storedId) {
+    const s = findSessionRow(bg.storedId);
+    return s?.title || s?.preview || 'Background session';
+  }
+  return 'Other session';
+}
+
 function renderNextServerRequest() {
   const banner = $('action-banner');
   const next = state.serverRequests[0];
@@ -1976,9 +2341,13 @@ function renderNextServerRequest() {
   }
   const { msg, ws } = next;
   const p = msg.params || {};
+  const reqSid = p.session_id || next.sessionId || null;
+  const sessionNote = reqSid && reqSid !== state.activeSessionId
+    ? ` — ${escapeHtml(sessionLabelForRuntimeId(reqSid))}`
+    : '';
   const queueNote = state.serverRequests.length > 1 ? ` (${state.serverRequests.length} pending)` : '';
   banner.innerHTML = `
-    <div class="action-title">Approval Needed${queueNote}</div>
+    <div class="action-title">Approval Needed${sessionNote}${queueNote}</div>
     <div class="action-body">${escapeHtml(p.command || p.description || JSON.stringify(p))}</div>
     <div class="action-buttons">
       <button class="pill-btn primary" id="act-allow">Allow Once</button>
@@ -2004,12 +2373,9 @@ function renderNextServerRequest() {
 function handleServerRequest(msg, ws) {
   const method = msg.method || '';
   if (method.includes('approval')) {
-    state.serverRequests.push({ msg, ws });
-    if (state.serverRequests.length === 1) {
-      renderNextServerRequest();
-    } else {
-      renderNextServerRequest();
-    }
+    const sessionId = msg.params?.session_id || state.activeSessionId || null;
+    state.serverRequests.push({ msg, ws, sessionId });
+    renderNextServerRequest();
     return;
   }
   // Never leave unhandled server->client requests hanging the agent
@@ -2032,6 +2398,14 @@ async function interruptTurn() {
   try {
     await rpc('session.interrupt', { session_id: sid });
     showToast('Interrupted');
+    // Defensive fallback: if the gateway doesn't emit message.complete/error within 4s, unlock streaming UI.
+    const snapSid = sid;
+    const snapEl = state.streamMsgEl;
+    setTimeout(() => {
+      if (state.streaming && state.stopRequested && state.streamSessionId === snapSid && state.streamMsgEl === snapEl) {
+        resetStream();
+      }
+    }, 4000);
   } catch (e) {
     showToast('Interrupt failed: ' + e.message);
   }
@@ -2342,7 +2716,7 @@ function closeOverlays() {
 }
 
 // ── Inbox: Signal deliveries with live daily-note checkboxes ──────────
-const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null };
+const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null, reqSeq: 0, openIds: new Set() };
 
 function inboxTimeLabel(ts) {
   const d = new Date(ts);
@@ -2365,19 +2739,27 @@ function updateInboxBadge(n) {
   } else if (badge) badge.remove();
 }
 
-async function loadInbox(view = inbox.view) {
+async function loadInbox(view = inbox.view, { fromPoll = false } = {}) {
+  const seq = ++inbox.reqSeq;
   inbox.loading = true;
   try {
     const r = await fetch(`/api/mobile/inbox?view=${view}`, { cache: 'no-store' });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    if (seq !== inbox.reqSeq || view !== inbox.view) return;
     inbox.items = d.items || [];
     updateInboxBadge(d.unread || 0);
-    if (!$('inbox-sheet').classList.contains('hidden')) renderInbox();
+    if (!$('inbox-sheet').classList.contains('hidden')) {
+      // On background polls, don't wipe the DOM if the user currently has a card open reading/checking off items.
+      const hasOpenCard = Boolean($('inbox-list')?.querySelector('.inbox-card.open'));
+      if (!fromPoll || !hasOpenCard) renderInbox();
+    }
   } catch (e) {
-    if (!$('inbox-sheet').classList.contains('hidden')) $('inbox-status').textContent = 'Couldn’t load inbox: ' + e.message;
+    if (seq === inbox.reqSeq && !$('inbox-sheet').classList.contains('hidden')) {
+      $('inbox-status').textContent = 'Couldn’t load inbox: ' + e.message;
+    }
   } finally {
-    inbox.loading = false;
+    if (seq === inbox.reqSeq) inbox.loading = false;
   }
 }
 
@@ -2411,7 +2793,8 @@ function inboxBodyEl(item) {
     const text = line
       .replace(/^\s*(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '')
       .trim();
-    const row = document.createElement('label');
+    // Use a div row instead of wrapping links in <label>, so tapping an <a> never toggles the checkbox.
+    const row = document.createElement('div');
     row.className = 'inbox-task' + (task.checked ? ' checked' : '');
     const box = document.createElement('input');
     box.type = 'checkbox';
@@ -2429,6 +2812,10 @@ function inboxBodyEl(item) {
       tag.textContent = 'here only';
       tag.title = 'Not found in a daily note — tracked in the app only';
     }
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('a') || e.target === box) return;
+      if (!box.disabled) box.click();
+    });
     box.addEventListener('change', async () => {
       const want = box.checked;
       row.classList.toggle('checked', want);
@@ -2472,6 +2859,7 @@ function updateInboxCardProgress(item) {
 
 function renderInbox() {
   const list = $('inbox-list');
+  const prevScroll = list.scrollTop;
   list.innerHTML = '';
   $('inbox-tab-inbox').classList.toggle('active', inbox.view === 'inbox');
   $('inbox-tab-done').classList.toggle('active', inbox.view === 'done');
@@ -2495,8 +2883,9 @@ function renderInbox() {
       list.appendChild(h);
     }
     const unread = !item.read && !item.done;
+    const isOpen = inbox.openIds.has(item.id);
     const card = document.createElement('article');
-    card.className = 'inbox-card' + (unread ? ' unread' : '');
+    card.className = 'inbox-card' + (unread ? ' unread' : '') + (isOpen ? ' open' : '');
     card.dataset.id = item.id;
     const total = item.tasks.length;
     const done = item.tasks.filter((t) => t.checked).length;
@@ -2510,9 +2899,15 @@ function renderInbox() {
         <button class="inbox-archive" aria-label="${item.done ? 'Move to inbox' : 'Mark done'}" title="${item.done ? 'Move to inbox' : 'Mark done'}">${item.done ? '↩' : '✓'}</button>
       </div>
       <div class="inbox-preview">${escapeHtml(preview)}</div>`;
+    if (isOpen) card.appendChild(inboxBodyEl(item));
     const expand = () => {
-      if (card.classList.contains('open')) { card.classList.remove('open'); return; }
+      if (card.classList.contains('open')) {
+        card.classList.remove('open');
+        inbox.openIds.delete(item.id);
+        return;
+      }
       card.classList.add('open');
+      inbox.openIds.add(item.id);
       if (!card.querySelector('.inbox-body')) card.appendChild(inboxBodyEl(item));
       if (unread && !item.read) {
         item.read = true;
@@ -2534,6 +2929,7 @@ function renderInbox() {
     attachSwipeToArchive(card, () => archiveInboxItem(item, card));
     list.appendChild(card);
   }
+  list.scrollTop = prevScroll;
 }
 
 async function archiveInboxItem(item, card) {
@@ -2541,6 +2937,7 @@ async function archiveInboxItem(item, card) {
   card.classList.add('leaving');
   try {
     await inboxMark([item.id], { done: toDone, read: true });
+    inbox.openIds.delete(item.id);
     setTimeout(() => {
       inbox.items = inbox.items.filter((x) => x.id !== item.id);
       if (!item.read && toDone) updateInboxBadge(Math.max(0, inbox.unread - 1));
@@ -2761,15 +3158,15 @@ function initUI() {
   $('inbox-tab-done').onclick = () => setInboxView('done');
   loadInbox('inbox');
   // Keep the badge fresh: poll every 2 min while visible, and on return to the app.
-  inbox.pollTimer = setInterval(() => { if (document.visibilityState === 'visible') loadInbox(); }, 120000);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadInbox(); });
+  inbox.pollTimer = setInterval(() => { if (document.visibilityState === 'visible') loadInbox(inbox.view, { fromPoll: true }); }, 120000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadInbox(inbox.view, { fromPoll: true }); });
 
   // Native shell (ios-app): hands-free voice mode runs natively so it survives screen lock.
   if (window.HERMES_NATIVE?.voice && window.ReactNativeWebView) {
     const vb = $('btn-native-voice');
     vb.classList.remove('hidden');
     vb.onclick = () => {
-      if (state.activeStoredId) markSeen(state.activeStoredId, Date.now() / 1000);
+      if (state.activeStoredId) markSeen(state.activeStoredId, hostNowSeconds(state.activeStoredId));
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'voice.start',
         storedSessionId: state.activeStoredId || null,
@@ -2799,9 +3196,10 @@ function initUI() {
   });
 
   // Reconnect immediately when returning to the PWA on iOS or regaining network.
-  // Leaving the app: hand queued follow-ups to the host so they run even if iOS suspends us.
+  // Leaving the app: flush pending seen watermarks & hand queued follow-ups to the host (without popping before ack).
   const handOffQueue = () => {
-    if (state.streaming && state.queue.length && state.activeSessionId) flushQueueToServer(state.activeSessionId);
+    flushSeenNow();
+    if (state.streaming && state.queue.length && state.activeSessionId) flushQueueToServer(state.activeSessionId, false);
   };
   window.addEventListener('pagehide', handOffQueue);
   // Keep unread dots / menu badge fresh while the app is open.
@@ -2826,25 +3224,48 @@ function initUI() {
     }
   });
 
-  // Keep layout height synced to iOS Safari visualViewport when keyboard opens/closes
+  // Keep layout height synced to iOS Safari / WKWebView visualViewport when keyboard opens/closes
   if (window.visualViewport) {
     const vv = window.visualViewport;
     const rootStyle = document.documentElement.style;
     let vvRaf = 0;
+    let wasKbOpen = false;
+    // Track baseline full height so WKWebView (where innerHeight shrinks along with vv.height) still detects keyboard open.
+    let baseHeight = Math.max(window.innerHeight, vv.height);
+    const isTextInputFocused = () => {
+      const a = document.activeElement;
+      return Boolean(a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'file'].includes(a.type))));
+    };
     const syncViewport = () => {
       vvRaf = 0;
+      if (!isTextInputFocused()) {
+        baseHeight = Math.max(baseHeight, window.innerHeight, vv.height);
+      }
       rootStyle.setProperty('--app-h', `${Math.round(vv.height)}px`);
       rootStyle.setProperty('--vv-top', `${Math.max(0, Math.round(vv.offsetTop))}px`);
-      const kbOpen = window.innerHeight - vv.height > 120;
+      const shrunkVsInner = window.innerHeight - vv.height > 120;
+      const shrunkVsBase = baseHeight - vv.height > 120;
+      const kbOpen = shrunkVsInner || (shrunkVsBase && isTextInputFocused());
       $('app').classList.toggle('kb-open', kbOpen);
-      // When the keyboard closes, undo any layout-viewport scroll iOS left behind
-      if (!kbOpen && (window.scrollY || document.documentElement.scrollTop)) window.scrollTo(0, 0);
+      if (kbOpen && !wasKbOpen) {
+        // Keep latest messages visible above the composer when the keyboard slides up.
+        requestAnimationFrame(() => scrollChatToBottom(true));
+      }
+      wasKbOpen = kbOpen;
+      // Undo any layout-viewport scroll iOS leaves behind (both on open and close)
+      if (window.scrollY || document.documentElement.scrollTop) window.scrollTo(0, 0);
     };
     const queueSync = () => { if (!vvRaf) vvRaf = requestAnimationFrame(syncViewport); };
     syncViewport();
     vv.addEventListener('resize', queueSync);
     vv.addEventListener('scroll', queueSync);
-    window.addEventListener('orientationchange', () => setTimeout(syncViewport, 300));
+    window.addEventListener('scroll', queueSync, { passive: true });
+    window.addEventListener('orientationchange', () => {
+      setTimeout(() => {
+        baseHeight = Math.max(window.innerHeight, vv.height);
+        syncViewport();
+      }, 300);
+    });
     // iOS animates the keyboard in; re-sync after it settles
     document.addEventListener('focusin', () => { queueSync(); setTimeout(syncViewport, 350); });
     document.addEventListener('focusout', () => setTimeout(syncViewport, 350));

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { listInbox, getItem, setDailyCheckbox } from './inbox.mjs';
@@ -14,10 +15,17 @@ const LISTEN_PORT = Number(process.env.LISTEN_PORT || 8444);
 const TOKEN_FILE = process.env.HERMES_TOKEN_FILE || path.join(process.env.HOME || '', '.hermes', 'mobile-serve-token');
 const MOBILE_STATE_FILE = process.env.HERMES_MOBILE_STATE || path.join(process.env.HOME || '', '.hermes', 'mobile-state.json');
 const MOBILE_FEEDBACK_FILE = process.env.HERMES_MOBILE_FEEDBACK || path.join(process.env.HOME || '', '.hermes', 'mobile-feedback.jsonl');
+// Optional comma-separated Tailscale user login allowlist.
+// Default empty allows any authenticated tailnet peer (single-user tailnet); set
+// HERMES_ALLOWED_TAILSCALE_USERS="you@example.com" to restrict, and optionally
+// HERMES_REQUIRE_TAILSCALE_USER=1 to fail closed if the list is unset.
 const ALLOWED_TAILSCALE_USERS = (process.env.HERMES_ALLOWED_TAILSCALE_USERS || '')
   .split(',')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
+const REQUIRE_TAILSCALE_USER = process.env.HERMES_REQUIRE_TAILSCALE_USER === '1';
+const MAX_WS_PENDING_MESSAGES = Number(process.env.HERMES_MAX_WS_PENDING_MESSAGES || 100);
+const MAX_WS_PENDING_BYTES = Number(process.env.HERMES_MAX_WS_PENDING_BYTES || 4 * 1024 * 1024);
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 if (!LOOPBACK_HOSTS.has(LISTEN_HOST) && process.env.HERMES_MOBILE_ALLOW_NON_LOOPBACK !== '1') {
@@ -85,11 +93,20 @@ function isSameOriginRequest(req) {
   return true;
 }
 
+function isLoopbackRemote(req) {
+  const addr = String(req.socket?.remoteAddress || '');
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 function isAllowedTailscaleUser(req) {
-  if (ALLOWED_TAILSCALE_USERS.length === 0) return true;
+  if (ALLOWED_TAILSCALE_USERS.length === 0) {
+    if (!REQUIRE_TAILSCALE_USER) return true;
+    // Fail closed when HERMES_REQUIRE_TAILSCALE_USER=1 unless direct loopback with no proxy headers
+    return isLoopbackRemote(req) && !req.headers['x-forwarded-for'] && !req.headers['x-forwarded-host'];
+  }
   const tsUser = String(req.headers['tailscale-user-login'] || '').trim().toLowerCase();
   // Direct localhost requests (from scripts / health checks) have no Tailscale-User-Login header
-  if (!tsUser && !req.headers['x-forwarded-for'] && !req.headers['x-forwarded-host']) {
+  if (!tsUser && isLoopbackRemote(req) && !req.headers['x-forwarded-for'] && !req.headers['x-forwarded-host']) {
     return true;
   }
   return ALLOWED_TAILSCALE_USERS.includes(tsUser);
@@ -109,6 +126,9 @@ function readToken() {
   }
 }
 
+let stateTmpCounter = 0;
+let stateQueue = Promise.resolve();
+
 function readMobileState() {
   try {
     return JSON.parse(fs.readFileSync(MOBILE_STATE_FILE, 'utf8'));
@@ -120,9 +140,28 @@ function readMobileState() {
 function writeMobileState(st) {
   const dir = path.dirname(MOBILE_STATE_FILE);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${MOBILE_STATE_FILE}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(st, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, MOBILE_STATE_FILE);
+  const tmp = `${MOBILE_STATE_FILE}.tmp.${process.pid}.${++stateTmpCounter}.${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(st, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, MOBILE_STATE_FILE);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+/** Serialize all read-modify-write operations on mobile-state.json through one in-process queue. */
+function withMobileState(mutator) {
+  const run = stateQueue.then(async () => {
+    const st = readMobileState();
+    let dirty = false;
+    const result = await mutator(st, () => { dirty = true; });
+    if (dirty) writeMobileState(st);
+    return result;
+  });
+  // Keep queue alive even if one operation throws
+  stateQueue = run.catch(() => {});
+  return run;
 }
 
 function readJsonBody(req, maxBytes = 1024 * 1024) {
@@ -194,7 +233,11 @@ function proxyHttp(req, res) {
     (upRes) => {
       const outHeaders = {};
       for (const [k, v] of Object.entries(upRes.headers)) {
-        if (!HOP_BY_HOP.has(k.toLowerCase())) outHeaders[k] = v;
+        if (!HOP_BY_HOP.has(k.toLowerCase())) outHeaders[k.toLowerCase()] = v;
+      }
+      // Add SECURITY_HEADERS only where upstream didn't set its own (e.g. OAuth pages ship their own CSP).
+      for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+        if (!(k in outHeaders)) outHeaders[k] = v;
       }
       res.writeHead(upRes.statusCode || 502, outHeaders);
       upRes.pipe(res);
@@ -326,9 +369,15 @@ const server = http.createServer((req, res) => {
 
   if (urlPath === '/api/mobile/stars') {
     if (req.method === 'GET') {
-      const st = readMobileState();
-      res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
-      res.end(JSON.stringify({ starred: st.starred || {} }));
+      withMobileState((st) => ({ starred: st.starred || {} }))
+        .then((payload) => {
+          res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify(payload));
+        })
+        .catch((err) => {
+          res.writeHead(500, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify({ error: 'Failed to read stars', detail: err.message }));
+        });
       return;
     }
     if (req.method === 'POST') {
@@ -339,19 +388,19 @@ const server = http.createServer((req, res) => {
           res.end(JSON.stringify({ error: 'session_id required' }));
           return;
         }
-        const st = readMobileState();
-        st.starred = st.starred || {};
-        if (body.starred) st.starred[sid] = Date.now();
-        else delete st.starred[sid];
-        try {
-          writeMobileState(st);
-        } catch (err) {
+        return withMobileState((st, markDirty) => {
+          st.starred = st.starred || {};
+          if (body.starred) st.starred[sid] = Date.now();
+          else delete st.starred[sid];
+          markDirty();
+          return { ok: true, starred: { ...st.starred } };
+        }).then((payload) => {
+          res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify(payload));
+        }).catch((err) => {
           res.writeHead(500, { 'content-type': 'application/json', ...SECURITY_HEADERS });
           res.end(JSON.stringify({ error: 'Failed to persist stars', detail: err.message }));
-          return;
-        }
-        res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
-        res.end(JSON.stringify({ ok: true, starred: st.starred }));
+        });
       }).catch((e) => {
         res.writeHead(400, { 'content-type': 'application/json', ...SECURITY_HEADERS });
         res.end(JSON.stringify({ error: e.message }));
@@ -367,36 +416,43 @@ const server = http.createServer((req, res) => {
   // Hermes' native last_read_at only covers desktop-owned sessions, so mobile keeps its own.
   if (urlPath === '/api/mobile/seen') {
     if (req.method === 'GET') {
-      const st = readMobileState();
-      res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
-      res.end(JSON.stringify({ seen: st.seen || {} }));
+      withMobileState((st) => ({ seen: st.seen || {} }))
+        .then((payload) => {
+          res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify(payload));
+        })
+        .catch((err) => {
+          res.writeHead(500, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify({ error: 'Failed to read seen state', detail: err.message }));
+        });
       return;
     }
     if (req.method === 'POST') {
       readJsonBody(req).then((body) => {
         const updates = body && typeof body.seen === 'object' && body.seen ? body.seen : {};
-        const st = readMobileState();
-        st.seen = st.seen || {};
-        for (const [sid, ts] of Object.entries(updates)) {
-          const n = Number(ts);
-          if (!sid || !Number.isFinite(n)) continue;
-          st.seen[String(sid).slice(0, 120)] = Math.max(Number(st.seen[sid]) || 0, n);
-        }
-        // Keep the file bounded: drop the oldest watermarks past 600 entries.
-        const entries = Object.entries(st.seen);
-        if (entries.length > 600) {
-          entries.sort((a, b) => b[1] - a[1]);
-          st.seen = Object.fromEntries(entries.slice(0, 600));
-        }
-        try {
-          writeMobileState(st);
-        } catch (err) {
+        return withMobileState((st, markDirty) => {
+          st.seen = st.seen || {};
+          for (const [sid, ts] of Object.entries(updates)) {
+            const n = Number(ts);
+            if (!sid || !Number.isFinite(n)) continue;
+            const key = String(sid).slice(0, 120);
+            st.seen[key] = Math.max(Number(st.seen[key]) || 0, n);
+          }
+          // Keep the file bounded: drop the oldest watermarks past 600 entries.
+          const entries = Object.entries(st.seen);
+          if (entries.length > 600) {
+            entries.sort((a, b) => b[1] - a[1]);
+            st.seen = Object.fromEntries(entries.slice(0, 600));
+          }
+          markDirty();
+          return { ok: true, seen: { ...st.seen } };
+        }).then((payload) => {
+          res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify(payload));
+        }).catch((err) => {
           res.writeHead(500, { 'content-type': 'application/json', ...SECURITY_HEADERS });
           res.end(JSON.stringify({ error: 'Failed to persist seen state', detail: err.message }));
-          return;
-        }
-        res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
-        res.end(JSON.stringify({ ok: true, seen: st.seen }));
+        });
       }).catch((e) => {
         res.writeHead(400, { 'content-type': 'application/json', ...SECURITY_HEADERS });
         res.end(JSON.stringify({ error: e.message }));
@@ -415,63 +471,65 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify(payload));
     };
     if (urlPath === '/api/mobile/inbox' && req.method === 'GET') {
-      try {
-        const st = readMobileState();
+      const view = new URL(req.url, 'http://x').searchParams.get('view') === 'done' ? 'done' : 'inbox';
+      withMobileState((st, markDirty) => {
         // First open: don't flood the badge with two weeks of history — only the last day is "new".
         if (!st.inbox?.read_before) {
           st.inbox = { ...(st.inbox || {}), read_before: Date.now() - 24 * 3600 * 1000 };
-          writeMobileState(st);
+          markDirty();
         }
-        const view = new URL(req.url, 'http://x').searchParams.get('view') === 'done' ? 'done' : 'inbox';
-        sendJson(200, listInbox(st, view));
-      } catch (e) {
-        sendJson(500, { error: 'Failed to read inbox', detail: e.message });
-      }
+        return listInbox(st, view);
+      })
+        .then((payload) => sendJson(200, payload))
+        .catch((e) => sendJson(500, { error: 'Failed to read inbox', detail: e.message }));
       return;
     }
     if (urlPath === '/api/mobile/inbox/mark' && req.method === 'POST') {
       readJsonBody(req).then((body) => {
         const ids = (Array.isArray(body.ids) ? body.ids : [body.id]).map(String).filter((s) => /^[\w-]{4,64}\/[\d_-]{19}$/.test(s)).slice(0, 200);
-        const st = readMobileState();
-        st.inbox = st.inbox || {};
-        for (const key of ['read', 'done']) {
-          if (typeof body[key] !== 'boolean') continue;
-          st.inbox[key] = st.inbox[key] || {};
-          for (const id of ids) {
-            if (body[key]) st.inbox[key][id] = Date.now();
-            else delete st.inbox[key][id];
+        return withMobileState((st, markDirty) => {
+          st.inbox = st.inbox || {};
+          for (const key of ['read', 'done']) {
+            if (typeof body[key] !== 'boolean') continue;
+            st.inbox[key] = st.inbox[key] || {};
+            for (const id of ids) {
+              if (body[key]) st.inbox[key][id] = Date.now();
+              else delete st.inbox[key][id];
+            }
           }
-        }
-        // Bound: forget flags for items older than the lookback window.
-        const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
-        for (const key of ['read', 'done']) {
-          for (const [id, t] of Object.entries(st.inbox[key] || {})) if (t < cutoff) delete st.inbox[key][id];
-        }
-        writeMobileState(st);
-        sendJson(200, { ok: true });
+          // Bound: forget flags for items older than the lookback window.
+          const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+          for (const key of ['read', 'done']) {
+            for (const [id, t] of Object.entries(st.inbox[key] || {})) if (t < cutoff) delete st.inbox[key][id];
+          }
+          markDirty();
+        }).then(() => sendJson(200, { ok: true }))
+          .catch((e) => sendJson(500, { error: 'Failed to update inbox state', detail: e.message }));
       }).catch((e) => sendJson(400, { error: e.message }));
       return;
     }
     if (urlPath === '/api/mobile/inbox/check' && req.method === 'POST') {
       readJsonBody(req).then((body) => {
-        const st = readMobileState();
-        const item = getItem(st, body.id);
-        if (!item) return sendJson(404, { error: 'Message not found' });
-        const task = item.tasks.find((t) => t.line === Number(body.line));
-        if (!task) return sendJson(404, { error: 'Not a checkable line' });
-        const checked = !!body.checked;
-        if (task.source === 'vault') {
-          // Flip the line where it lives now (rollover carries it forward to the newest note).
-          const ref = task.refs[task.refs.length - 1];
-          const r = setDailyCheckbox(ref, checked);
-          return sendJson(200, { ok: true, source: 'vault', checked, file: r.file, changed: r.changed });
-        }
-        st.inbox = st.inbox || {};
-        st.inbox.checks = st.inbox.checks || {};
-        st.inbox.checks[`${item.id}#${task.line}`] = checked;
-        writeMobileState(st);
-        return sendJson(200, { ok: true, source: 'local', checked });
-      }).catch((e) => sendJson(409, { error: e.message }));
+        return withMobileState((st, markDirty) => {
+          const item = getItem(st, body.id);
+          if (!item) return { status: 404, payload: { error: 'Message not found' } };
+          const task = item.tasks.find((t) => t.line === Number(body.line));
+          if (!task) return { status: 404, payload: { error: 'Not a checkable line' } };
+          const checked = !!body.checked;
+          if (task.source === 'vault') {
+            // Flip the line where it lives now (rollover carries it forward to the newest note).
+            const ref = task.refs[task.refs.length - 1];
+            const r = setDailyCheckbox(ref, checked);
+            return { status: 200, payload: { ok: true, source: 'vault', checked, file: r.file, changed: r.changed } };
+          }
+          st.inbox = st.inbox || {};
+          st.inbox.checks = st.inbox.checks || {};
+          st.inbox.checks[`${item.id}#${task.line}`] = checked;
+          markDirty();
+          return { status: 200, payload: { ok: true, source: 'local', checked } };
+        }).then(({ status, payload }) => sendJson(status, payload))
+          .catch((e) => sendJson(e?.statusCode || 409, { error: e.message }));
+      }).catch((e) => sendJson(400, { error: e.message }));
       return;
     }
     sendJson(405, { error: 'Method not allowed' });
@@ -543,6 +601,7 @@ server.on('upgrade', (req, socket, head) => {
     const upstreamUrl = `ws://${HERMES_HOST}:${HERMES_PORT}/api/ws?token=${encodeURIComponent(token)}`;
     const upstreamWs = new WebSocket(upstreamUrl, { maxPayload: 32 * 1024 * 1024 });
     const pending = [];
+    let pendingBytes = 0;
     let clientAlive = true;
 
     clientWs.on('pong', () => {
@@ -561,6 +620,8 @@ server.on('upgrade', (req, socket, head) => {
 
     const closeBoth = (rawCode = 1000, reason = '') => {
       clearInterval(pingTimer);
+      pending.length = 0;
+      pendingBytes = 0;
       const code = sanitizeCloseCode(rawCode);
       if (clientWs.readyState <= WebSocket.OPEN) {
         try { clientWs.close(code, reason); } catch { clientWs.terminate(); }
@@ -575,6 +636,7 @@ server.on('upgrade', (req, socket, head) => {
         if (upstreamWs.readyState === WebSocket.OPEN) upstreamWs.send(msg);
       }
       pending.length = 0;
+      pendingBytes = 0;
     });
 
     clientWs.on('message', (data, isBinary) => {
@@ -582,7 +644,13 @@ server.on('upgrade', (req, socket, head) => {
       if (upstreamWs.readyState === WebSocket.OPEN) {
         upstreamWs.send(payload);
       } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+        const size = isBinary ? data.length : Buffer.byteLength(payload, 'utf8');
+        if (pending.length + 1 > MAX_WS_PENDING_MESSAGES || pendingBytes + size > MAX_WS_PENDING_BYTES) {
+          closeBoth(1009, 'Pending buffer exceeded');
+          return;
+        }
         pending.push(payload);
+        pendingBytes += size;
       }
     });
 

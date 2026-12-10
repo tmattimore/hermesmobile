@@ -6,7 +6,9 @@
 // mobile-state.json under `inbox`.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const HOME = process.env.HOME || '';
 const CRON_DIR = process.env.HERMES_CRON_DIR || path.join(HOME, '.hermes', 'cron');
@@ -14,20 +16,31 @@ const VAULT = process.env.HERMES_VAULT || path.join(HOME, 'Obsidian', 'tmattimor
 const DAILY_REL = 'daily-notes';
 const LOOKBACK_DAYS = Number(process.env.HERMES_INBOX_DAYS || 14);
 const MAX_ITEMS = 80;
+const MAX_CACHE_ENTRIES = 500;
 const FILE_RE = /^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\.md$/;
 const DAILY_FILE_RE = /^daily-notes\/\d{4}-\d{2}-\d{2}\.md$/;
 const TASK_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+\[( |x|X)\]\s+(.*)$/;
 const LIST_RE = /^(\s*)(?:[-*+•]|\d+[.)])\s+(?!\[[ xX]\])(.+)$/;
 
 // ── helpers ───────────────────────────────────────────────────────────
-const cache = new Map(); // abs path -> { mtimeMs, value }
+const cache = new Map(); // abs path -> { mtimeMs, value } (LRU bounded to MAX_CACHE_ENTRIES)
 function readCached(abs, parse) {
   let st;
   try { st = fs.statSync(abs); } catch { return null; }
   const hit = cache.get(abs);
-  if (hit && hit.mtimeMs === st.mtimeMs) return hit.value;
+  if (hit && hit.mtimeMs === st.mtimeMs) {
+    // Refresh LRU recency
+    cache.delete(abs);
+    cache.set(abs, hit);
+    return hit.value;
+  }
   const value = parse(fs.readFileSync(abs, 'utf8'));
+  cache.delete(abs);
   cache.set(abs, { mtimeMs: st.mtimeMs, value });
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    cache.delete(oldestKey);
+  }
   return value;
 }
 
@@ -70,6 +83,35 @@ export function deliveredText(file) {
 }
 
 const STOP = new Set(['the', 'and', 'for', 'with', 'to', 'of', 'on', 'in', 'a', 'an', 'at', 'is', 'it', 'or', 'by', 'be', 'up', 'as', 'so', 'if', 'he', 'his', 'her', 'she', 'my', 'me', 'you', 'your', 'this', 'that', 'from']);
+const COMMON_WORDS = new Set([
+  'call', 'email', 'send', 'write', 'review', 'check', 'update', 'follow', 'meeting', 'notes',
+  'schedule', 'book', 'pay', 'buy', 'get', 'ask', 'tell', 'ping', 'text', 'reply', 'read',
+  'finish', 'start', 'make', 'create', 'fix', 'clean', 'plan', 'order', 'cancel', 'confirm',
+  'share', 'post', 'draft', 'edit', 'prep', 'prepare', 'submit', 'approve', 'sign', 'sync',
+  'discuss', 'schedule', 'task', 'todo', 'item', 'today', 'tomorrow', 'week', 'month', 'morning',
+  'afternoon', 'evening', 'urgent', 'important', 'done', 'pending', 'new', 'old', 'next', 'last',
+  'first', 'final', 'quick', 'short', 'long', 'open', 'close', 'add', 'remove', 'move', 'run',
+  'test', 'build', 'ship', 'deploy', 'merge', 'push', 'pull', 'report', 'summary', 'doc', 'docs',
+  'note', 'file', 'link', 'page', 'site', 'app', 'work', 'home', 'team', 'client', 'project',
+  'budget', 'invoice', 'rent', 'bill', 'bills', 'tax', 'taxes', 'groceries', 'dentist', 'doctor',
+  'gym', 'workout', 'flight', 'hotel', 'trip', 'dinner', 'lunch', 'coffee', 'breakfast', 'mom', 'dad',
+]);
+
+/** Normalize task text for exact short-task matching (strips markdown, wikilinks, (Name) prefix, trailing — [[...]]). */
+export function normalizeTaskText(s) {
+  return String(s || '')
+    .replace(/<!--.*?-->/g, ' ')
+    .replace(/\s*[—–-]\s*\[\[[^\]]*\]\]\s*$/, '')
+    .replace(/^\s*\([^)]{1,40}\)\s*/, '')
+    .replace(/\[\[(?:[^\]|]*\|)?([^\]]+)\]\]/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[*_`~]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function tokens(s) {
   const clean = String(s)
     .replace(/<!--.*?-->/g, ' ')
@@ -78,6 +120,40 @@ function tokens(s) {
     .toLowerCase();
   return new Set(clean.split(/[^a-z0-9]+/).filter((t) => t.length > 1 && !STOP.has(t)));
 }
+
+/** Extract distinguishing tokens (proper-noun-like capitalized words not at sentence start, numbers, alphanumerics with digits). */
+function distinguishingTokens(s) {
+  const clean = String(s || '')
+    .replace(/<!--.*?-->/g, ' ')
+    .replace(/\s*[—–-]\s*\[\[[^\]]*\]\]\s*$/, '')
+    .replace(/\[\[(?:[^\]|]*\|)?([^\]]+)\]\]/g, ' $1 ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, ' $1 ')
+    .replace(/[*_`~]/g, ' ');
+  const out = new Set();
+  const words = clean.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  words.forEach((w, idx) => {
+    const low = w.toLowerCase();
+    if (STOP.has(low)) return;
+    if (/\d/.test(w)) {
+      out.add(low);
+      return;
+    }
+    // Capitalized word after index 0 (or non-common capitalized word anywhere) is likely a name/entity
+    if (/^[A-Z][a-z]+$/.test(w) && (idx > 0 || !COMMON_WORDS.has(low)) && !COMMON_WORDS.has(low)) {
+      out.add(low);
+    }
+  });
+  return out;
+}
+
+function hasDistinguishingConflict(wantDist, candDist, wantToks, candToks) {
+  // Reject if both sides have distinguishing tokens (e.g. names/numbers) and each has at least one
+  // distinguishing token completely absent from the other side (e.g. "John" vs "Jane", "Q3" vs "Q4").
+  const wantOnly = [...wantDist].filter((t) => !candToks.has(t));
+  const candOnly = [...candDist].filter((t) => !wantToks.has(t));
+  return wantOnly.length > 0 && candOnly.length > 0;
+}
+
 function dice(a, b) {
   if (!a.size || !b.size) return { score: 0, shared: 0 };
   let shared = 0;
@@ -90,7 +166,16 @@ function parseDaily(text) {
   const tasks = [];
   lines.forEach((line, idx) => {
     const m = line.match(TASK_RE);
-    if (m && m[3].trim()) tasks.push({ idx, line, checked: m[2] !== ' ', toks: tokens(m[3]) });
+    if (m && m[3].trim()) {
+      tasks.push({
+        idx,
+        line,
+        checked: m[2] !== ' ',
+        toks: tokens(m[3]),
+        norm: normalizeTaskText(m[3]),
+        dist: distinguishingTokens(m[3]),
+      });
+    }
   });
   return { tasks };
 }
@@ -102,18 +187,31 @@ function dailyNote(date) {
 }
 
 /** Best matching checkbox line in each daily note from the message's date through today. */
-function findRefs(text, fromDate, today) {
+export function findRefs(text, fromDate, today) {
   const want = tokens(text);
-  if (want.size < 3) return [];
+  const wantNorm = normalizeTaskText(text);
+  const wantDist = distinguishingTokens(text);
+  if (!wantNorm) return [];
   const refs = [];
   for (let d = fromDate; d <= today; d = addDays(d, 1)) {
     const note = dailyNote(d);
     if (!note) continue;
+    // 1. Exact normalized match (handles short tasks like "Call Mom" or "Pay rent" with <3 tokens)
+    const exactMatches = note.tasks.filter((t) => t.norm && t.norm === wantNorm);
+    if (exactMatches.length === 1) {
+      const best = exactMatches[0];
+      refs.push({ file: note.rel, line: best.idx, text: best.line, checked: best.checked, date: d });
+      continue;
+    }
+    if (exactMatches.length > 1) continue; // ambiguous exact duplicate in daily note
+    // 2. Fuzzy token match for longer tasks (>= 3 tokens), rejecting distinguishing-token conflicts
+    if (want.size < 3) continue;
     let best = null;
     let second = 0;
     for (const t of note.tasks) {
       const { score, shared } = dice(want, t.toks);
       if (shared < 3) continue;
+      if (hasDistinguishingConflict(wantDist, t.dist, want, t.toks)) continue;
       if (!best || score > best.score) { second = best?.score || 0; best = { ...t, score }; }
       else if (score > second) second = score;
     }
@@ -203,16 +301,27 @@ export function unreadCount(mobileState) {
   return listInbox(mobileState, 'inbox').unread;
 }
 
+let tmpCounter = 0;
+
+function makeConflictError(msg) {
+  const err = new Error(msg);
+  err.statusCode = 409;
+  err.code = 'CONFLICT';
+  return err;
+}
+
 /**
  * Flip one checkbox line in a daily note. Verifies the line is still what the client saw (or
- * finds it uniquely if lines shifted), changes only the `[ ]`/`[x]` marker, writes atomically,
- * and re-reads to confirm nothing else moved.
+ * finds it uniquely if lines shifted), changes only the `[ ]`/`[x]` marker, writes via a temp
+ * file outside the synced vault, detects concurrent modifications before moving into place,
+ * and never rolls back stale `before` content on mismatch.
  */
-export function setDailyCheckbox(ref, checked) {
+export function setDailyCheckbox(ref, checked, opts = {}) {
   const rel = String(ref?.file || '');
   if (!DAILY_FILE_RE.test(rel)) throw new Error('Only daily-notes/YYYY-MM-DD.md can be edited');
   const abs = path.join(VAULT, rel);
   if (!abs.startsWith(path.join(VAULT, DAILY_REL) + path.sep)) throw new Error('Bad path');
+  const beforeStat = fs.statSync(abs);
   const before = fs.readFileSync(abs, 'utf8');
   const lines = before.split('\n');
   const expected = String(ref.text ?? '');
@@ -224,7 +333,7 @@ export function setDailyCheckbox(ref, checked) {
     const altHits = lines.reduce((acc, l, i) => (l === alt ? [...acc, i] : acc), []);
     if (hits.length === 1) idx = hits[0];
     else if (!hits.length && altHits.length === 1) idx = altHits[0];
-    else throw new Error(`Line changed in ${rel}; refresh and try again`);
+    else throw makeConflictError(`Line changed in ${rel}; refresh and try again`);
   }
   const m = lines[idx].match(TASK_RE);
   if (!m) throw new Error('Not a checkbox line');
@@ -232,15 +341,46 @@ export function setDailyCheckbox(ref, checked) {
   if (updated === lines[idx]) return { file: rel, line: idx, text: updated, changed: false };
   lines[idx] = updated;
   const after = lines.join('\n');
-  const mode = fs.statSync(abs).mode & 0o777;
-  const tmp = `${abs}.hm-tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, after, { mode });
-  fs.renameSync(tmp, abs);
-  const disk = fs.readFileSync(abs, 'utf8').split('\n');
-  const ok = disk.length === lines.length && disk.every((l, i) => (i === idx ? l === updated : l === before.split('\n')[i]));
-  if (!ok) {
-    fs.writeFileSync(abs, before, { mode });
-    throw new Error(`Write verification failed for ${rel}; restored`);
+  const mode = beforeStat.mode & 0o777;
+
+  // Write temp file outside the synced Obsidian vault so Obsidian Sync / iCloud never sees it.
+  const tmpDir = process.env.HERMES_INBOX_TMP_DIR || os.tmpdir();
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const suffix = `${process.pid}-${++tmpCounter}-${crypto.randomBytes(6).toString('hex')}`;
+  const tmp = path.join(tmpDir, `hm-daily-${suffix}.tmp`);
+  let fallbackTmp = null;
+  try {
+    fs.writeFileSync(tmp, after, { mode });
+    // Test hook (no-op in production) so unit tests can simulate concurrent edits between read & write.
+    if (typeof opts._beforeCommit === 'function') opts._beforeCommit();
+    // Concurrent-modification check immediately before replacing the vault file.
+    const nowStat = fs.statSync(abs);
+    const nowContent = fs.readFileSync(abs, 'utf8');
+    if (nowStat.mtimeMs !== beforeStat.mtimeMs || nowContent !== before) {
+      throw makeConflictError(`${rel} was modified concurrently; refresh and try again`);
+    }
+    try {
+      fs.renameSync(tmp, abs);
+    } catch (err) {
+      if (err?.code !== 'EXDEV') throw err;
+      // Cross-device fallback: copy to a hidden temp path in the target dir, rename atomically,
+      // and clean up in finally if anything fails.
+      fallbackTmp = path.join(path.dirname(abs), `.hm-tmp-${suffix}`);
+      fs.copyFileSync(tmp, fallbackTmp);
+      fs.chmodSync(fallbackTmp, mode);
+      const recheckStat = fs.statSync(abs);
+      const recheckContent = fs.readFileSync(abs, 'utf8');
+      if (recheckStat.mtimeMs !== beforeStat.mtimeMs || recheckContent !== before) {
+        throw makeConflictError(`${rel} was modified concurrently; refresh and try again`);
+      }
+      fs.renameSync(fallbackTmp, abs);
+      fallbackTmp = null;
+    }
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+    if (fallbackTmp) {
+      try { fs.unlinkSync(fallbackTmp); } catch {}
+    }
   }
   cache.delete(abs);
   return { file: rel, line: idx, text: updated, changed: true };

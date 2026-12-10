@@ -10,13 +10,21 @@ export class HermesClient {
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private listeners = new Set<(ev: GatewayEvent) => void>();
+  private reconnectListeners = new Set<() => void>();
+  private disconnectListeners = new Set<() => void>();
   private requestHandler: ((method: string, params: any) => Promise<any> | any) | null = null;
+  private autoReconnect = false;
+  private closedManually = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectPromise: Promise<void> | null = null;
   readonly baseUrl: string;
   private makeWs: WsFactory;
 
-  constructor(baseUrl: string, makeWs: WsFactory) {
+  constructor(baseUrl: string, makeWs: WsFactory, opts?: { autoReconnect?: boolean }) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.makeWs = makeWs;
+    this.autoReconnect = opts?.autoReconnect ?? true;
   }
 
   get origin(): string {
@@ -24,24 +32,88 @@ export class HermesClient {
   }
 
   connect(timeoutMs = 10000): Promise<void> {
+    this.closedManually = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws && this.ws.readyState === 1) return Promise.resolve();
+    if (this.connectPromise) return this.connectPromise;
     const wsUrl = this.baseUrl.replace(/^http/, 'ws') + '/api/ws';
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<void>((resolve, reject) => {
       const ws = this.makeWs(wsUrl, this.origin);
       this.ws = ws;
-      const timer = setTimeout(() => { reject(new Error('WebSocket connect timeout')); try { ws.close(); } catch {} }, timeoutMs);
-      ws.onopen = () => { clearTimeout(timer); resolve(); };
-      ws.onerror = () => { clearTimeout(timer); reject(new Error('WebSocket error')); };
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.connectPromise = null;
+        reject(new Error('WebSocket connect timeout'));
+        try { ws.close(); } catch {}
+      }, timeoutMs);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        const wasReconnect = this.reconnectAttempts > 0;
+        this.reconnectAttempts = 0;
+        if (!settled) {
+          settled = true;
+          this.connectPromise = null;
+          resolve();
+        }
+        if (wasReconnect) {
+          for (const fn of this.reconnectListeners) { try { fn(); } catch {} }
+        }
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          this.connectPromise = null;
+          reject(new Error('WebSocket error'));
+        }
+      };
       ws.onclose = () => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          this.connectPromise = null;
+          reject(new Error('WebSocket closed'));
+        }
         for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('Connection closed')); }
         this.pending.clear();
         if (this.ws === ws) this.ws = null;
+        if (!this.closedManually) {
+          for (const fn of this.disconnectListeners) { try { fn(); } catch {} }
+          if (this.autoReconnect) this.scheduleReconnect();
+        }
       };
       ws.onmessage = (m: MessageEvent) => this.onMessage(String(m.data));
     });
+    this.connectPromise = promise;
+    return promise;
+  }
+
+  private scheduleReconnect() {
+    if (this.closedManually || this.reconnectTimer) return;
+    const attempt = this.reconnectAttempts++;
+    const base = Math.min(15000, 1000 * Math.pow(1.6, attempt));
+    const jitter = Math.random() * 400;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closedManually) return;
+      this.connect().catch(() => {
+        if (!this.closedManually && this.autoReconnect) this.scheduleReconnect();
+      });
+    }, base + jitter);
   }
 
   close() {
+    this.closedManually = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.connectPromise = null;
     try { this.ws?.close(); } catch {}
     this.ws = null;
   }
@@ -53,6 +125,16 @@ export class HermesClient {
   onEvent(fn: (ev: GatewayEvent) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  onReconnect(fn: () => void): () => void {
+    this.reconnectListeners.add(fn);
+    return () => this.reconnectListeners.delete(fn);
+  }
+
+  onDisconnect(fn: () => void): () => void {
+    this.disconnectListeners.add(fn);
+    return () => this.disconnectListeners.delete(fn);
   }
 
   /** Server→client requests (approvals, clarify). */

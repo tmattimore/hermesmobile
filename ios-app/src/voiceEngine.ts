@@ -49,6 +49,10 @@ export class VoiceEngine {
   private playheadTime = 0;
   private replyText = '';
   private unsubscribe: (() => void) | null = null;
+  private unsubReconnect: (() => void) | null = null;
+  private unsubDisconnect: (() => void) | null = null;
+  private interruptionSub: { remove?: () => void } | null = null;
+  private interrupted = false;
 
   private client: HermesClient;
   private getSessionId: () => Promise<string>;
@@ -78,9 +82,30 @@ export class VoiceEngine {
     });
     await AudioManager.setAudioSessionActivity(true);
     AudioManager.observeAudioInterruptions(true);
+    this.interruptionSub = AudioManager.addSystemEventListener('interruption', (ev) => {
+      if (!this.running) return;
+      if (ev.type === 'began') {
+        this.interrupted = true;
+        this.stopPlayback();
+        this.resetVad();
+        try { this.recorder?.stop(); } catch {}
+      } else if (ev.type === 'ended') {
+        this.interrupted = false;
+        this.recoverAudioAfterInterruption().catch(() => {});
+      }
+    }) || null;
 
     this.sessionId = await this.getSessionId();
     this.unsubscribe = this.client.onEvent((ev) => this.onGatewayEvent(ev));
+    this.unsubDisconnect = this.client.onDisconnect(() => {
+      if (!this.running) return;
+      this.sessionId = null;
+      this.onUpdate({ phase: this.phase, error: 'Connection lost — reconnecting…' });
+    });
+    this.unsubReconnect = this.client.onReconnect(() => {
+      if (!this.running) return;
+      this.reattachSession().catch(() => {});
+    });
 
     this.ctx = new AudioContext({ sampleRate: 24000 });
     this.recorder = new AudioRecorder();
@@ -96,12 +121,42 @@ export class VoiceEngine {
     this.setPhase('listening');
   }
 
+  private async recoverAudioAfterInterruption() {
+    if (!this.running || this.interrupted) return;
+    try { await AudioManager.setAudioSessionActivity(true); } catch {}
+    try { await (this.ctx as any)?.resume?.(); } catch {}
+    try { await this.recorder?.start(); } catch {}
+    if (this.running && !this.interrupted) this.setPhase('listening');
+  }
+
+  private async reattachSession() {
+    if (!this.running) return;
+    try {
+      this.sessionId = await this.getSessionId();
+      this.onUpdate({ phase: this.phase, error: '' });
+      if (this.phase === 'thinking' || this.phase === 'speaking') {
+        this.stopPlayback();
+        this.setPhase('listening');
+      }
+    } catch (e: any) {
+      this.onUpdate({ phase: 'error', error: 'Reconnect failed: ' + String(e?.message || e) });
+    }
+  }
+
   async stop() {
     this.running = false;
+    this.interrupted = false;
     this.turnSeq++;
     this.stopPlayback();
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.unsubReconnect?.();
+    this.unsubReconnect = null;
+    this.unsubDisconnect?.();
+    this.unsubDisconnect = null;
+    try { this.interruptionSub?.remove?.(); } catch {}
+    this.interruptionSub = null;
+    try { AudioManager.observeAudioInterruptions(false); } catch {}
     try { this.recorder?.clearOnAudioReady(); await this.recorder?.stop(); } catch {}
     this.recorder = null;
     try { await this.ctx?.close(); } catch {}
@@ -123,7 +178,7 @@ export class VoiceEngine {
 
   // ── VAD ──────────────────────────────────────────────────────────────
   private onFrame(raw: Float32Array) {
-    if (!this.running) return;
+    if (!this.running || this.interrupted) return;
     const frame = new Float32Array(raw); // copy: native buffer is reused
     const level = rms(frame);
     const frameMs = (frame.length / SAMPLE_RATE) * 1000;
@@ -145,7 +200,12 @@ export class VoiceEngine {
       }
       return;
     }
-    if (this.phase === 'transcribing') return; // ignore mic while a phrase is in flight
+    // Ignore ambient mic noise while transcribing or waiting for the model to start replying
+    // (otherwise noise > START_RMS flips phase to 'hearing' and drops all reply deltas).
+    if (this.phase === 'transcribing' || this.phase === 'thinking') {
+      this.pushPreroll(frame);
+      return;
+    }
 
     if (!this.inSpeech) {
       if (level > START_RMS) {
@@ -229,9 +289,13 @@ export class VoiceEngine {
       for (const s of this.chunker.flush()) this.enqueueSpeech(s, seq);
       this.onUpdate({ phase: this.phase, replyText: this.replyText });
       // Back to listening once the last sentence finishes playing.
-      this.ttsQueue = this.ttsQueue.then(() => this.waitForPlaybackEnd(seq)).then(() => {
-        if (seq === this.turnSeq && this.running) this.setPhase('listening');
-      });
+      this.ttsQueue = this.ttsQueue
+        .catch(() => {})
+        .then(() => this.waitForPlaybackEnd(seq))
+        .catch(() => {})
+        .then(() => {
+          if (seq === this.turnSeq && this.running) this.setPhase('listening');
+        });
     } else if (ev.type === 'error') {
       this.onUpdate({ phase: 'error', error: ev.payload?.message || 'Hermes error' });
       if (this.running) this.setPhase('listening');
@@ -239,23 +303,28 @@ export class VoiceEngine {
   }
 
   private enqueueSpeech(sentence: string, seq: number) {
-    // Fetch TTS in parallel, play strictly in order.
+    // Fetch TTS in parallel, play strictly in order; isolate per-sentence failures so the queue never poisons.
     const audio = this.client.speak(sentence).catch(() => ({ data_url: undefined }));
     this.ttsQueue = this.ttsQueue.then(async () => {
-      const { data_url } = await audio;
-      if (seq !== this.turnSeq || !this.running || !data_url || !this.ctx) return;
-      const b64 = data_url.slice(data_url.indexOf(',') + 1);
-      const buf = await this.ctx.decodeAudioData(base64ToArrayBuffer(b64));
-      if (seq !== this.turnSeq || !this.ctx) return;
-      const src = this.ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(this.ctx.destination);
-      const startAt = Math.max(this.ctx.currentTime + 0.02, this.playheadTime);
-      this.playheadTime = startAt + buf.duration;
-      this.playing.add(src);
-      src.onended = () => { this.playing.delete(src); };
-      src.start(startAt);
-      if (this.phase !== 'speaking') this.setPhase('speaking');
+      try {
+        const { data_url } = await audio;
+        if (seq !== this.turnSeq || !this.running || !data_url || !this.ctx) return;
+        const comma = data_url.indexOf(',');
+        const b64 = comma >= 0 ? data_url.slice(comma + 1) : data_url;
+        const buf = await this.ctx.decodeAudioData(base64ToArrayBuffer(b64));
+        if (seq !== this.turnSeq || !this.running || !this.ctx) return;
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        const startAt = Math.max(this.ctx.currentTime + 0.02, this.playheadTime);
+        this.playheadTime = startAt + buf.duration;
+        this.playing.add(src);
+        src.onended = () => { this.playing.delete(src); };
+        src.start(startAt);
+        if (this.phase !== 'speaking') this.setPhase('speaking');
+      } catch {
+        // Keep the TTS queue alive for subsequent sentences and playback completion.
+      }
     });
   }
 

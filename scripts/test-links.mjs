@@ -32,6 +32,9 @@ const cases = [
   ['No links: javascript:alert(1) and ftp://x', []],
   ['[evil](javascript:alert(1))', []],
   ['"https://example.com/quoted"', [['https://example.com/quoted', 'https://example.com/quoted']]],
+  ['[**bold**](https://example.com/bold-label)', [['https://example.com/bold-label', '<strong>bold</strong>']]],
+  ['See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) for info', [['https://en.wikipedia.org/wiki/Foo_(bar)', 'Foo']]],
+  ['Email mailto:boss@example.com or [call](tel:+15551234567)', [['mailto:boss@example.com', 'mailto:boss@example.com'], ['tel:+15551234567', 'call']]],
 ];
 
 let fail = 0;
@@ -41,5 +44,31 @@ for (const [md, want] of cases) {
   if (!ok) fail++;
   console.log(ok ? 'PASS' : 'FAIL', JSON.stringify(md).slice(0, 60), ok ? '' : `\n   got  ${JSON.stringify(got)}\n   want ${JSON.stringify(want)}`);
 }
+
+// Table rendering checks: no-outer-pipe tables, single-dash separator, alignment, inline code with | in a cell
+const check = (name, cond, detail = '') => {
+  if (!cond) fail++;
+  console.log(cond ? 'PASS' : 'FAIL', name, cond ? '' : detail);
+};
+
+const noOuterHtml = renderMarkdown('Col A | Col B | Col C\n- | :-: | -:\nleft | mid | right');
+check(
+  'no-outer-pipe table + single-dash sep + alignment',
+  noOuterHtml.includes('<table>') &&
+    noOuterHtml.includes('<th>Col A</th>') &&
+    noOuterHtml.includes('<th style="text-align:center">Col B</th>') &&
+    noOuterHtml.includes('<th style="text-align:right">Col C</th>') &&
+    noOuterHtml.includes('<td style="text-align:center">mid</td>') &&
+    noOuterHtml.includes('<td style="text-align:right">right</td>'),
+  noOuterHtml,
+);
+
+const pipeInCodeHtml = renderMarkdown('| Expr | Result |\n| --- | --- |\n| `a | b` | **ok** |');
+check(
+  'inline code with | in table cell stays inside one <td>',
+  pipeInCodeHtml.includes('<td><code>a | b</code></td><td><strong>ok</strong></td>'),
+  pipeInCodeHtml,
+);
+
 console.log(fail ? `${fail} failed` : 'all passed');
 process.exit(fail ? 1 : 0);

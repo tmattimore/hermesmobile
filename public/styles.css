@@ -72,7 +72,8 @@ html, body {
   background: var(--bg);
 }
 
-/* Home mode: composer sits at the top above project pills & project sessions */
+/* Home mode: composer sits at the top above project pills & project sessions,
+   except when the keyboard is open — then move it back above the keyboard. */
 .app.home-mode .topbar { order: 1; }
 .app.home-mode .composer-wrap {
   order: 2;
@@ -85,6 +86,13 @@ html, body {
   padding: 14px 14px calc(env(safe-area-inset-bottom) + 24px);
 }
 .app.home-mode .action-banner { order: 4; }
+.app.home-mode.kb-open .composer-wrap {
+  order: 5;
+  border-top: 1px solid var(--border);
+  border-bottom: none;
+  padding: 8px 12px 8px;
+}
+.app.home-mode.kb-open .home-greeting { display: none; }
 .app:not(.home-mode) .home-greeting { display: none; }
 
 .home-greeting {
@@ -323,6 +331,7 @@ html, body {
   border-bottom-right-radius: 6px;
   white-space: pre-wrap;
 }
+.msg.user .msg-bubble a { color: var(--accent); text-decoration: underline; }
 .msg.assistant .msg-bubble {
   max-width: 100%;
   background: transparent;
