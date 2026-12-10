@@ -61,7 +61,7 @@ function Shell() {
   const isAllowedExternalUrl = useCallback((url: string) => {
     try {
       const proto = new URL(url).protocol.toLowerCase();
-      return proto === 'http:' || proto === 'https:' || proto === 'mailto:' || proto === 'tel:';
+      return proto === 'http:' || proto === 'https:' || proto === 'mailto:' || proto === 'tel:' || proto === 'obsidian:';
     } catch {
       return false;
     }

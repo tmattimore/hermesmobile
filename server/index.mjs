@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { listInbox, getItem, setDailyCheckbox } from './inbox.mjs';
+import { listInbox, getItem, setDailyCheckbox, VAULT_NAME } from './inbox.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -533,6 +533,13 @@ const server = http.createServer((req, res) => {
       return;
     }
     sendJson(405, { error: 'Method not allowed' });
+    return;
+  }
+
+  // Which vault obsidian:// links should open (client renders [[wikilinks]] against it).
+  if (urlPath === '/api/mobile/vault' && req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+    res.end(JSON.stringify({ name: VAULT_NAME }));
     return;
   }
 

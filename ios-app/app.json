@@ -16,6 +16,7 @@
         "NSMicrophoneUsageDescription": "Hermes uses the microphone for voice mode and dictation.",
         "NSLocalNetworkUsageDescription": "Hermes connects to your Hermes host over Tailscale.",
         "UIBackgroundModes": ["audio", "remote-notification"],
+        "LSApplicationQueriesSchemes": ["obsidian"],
         "ITSAppUsesNonExemptEncryption": false
       }
     },

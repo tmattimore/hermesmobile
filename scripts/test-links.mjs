@@ -13,9 +13,19 @@ const grab = (name) => {
   }
   return src.slice(start, i + 1);
 };
-const renderMarkdown = new Function(`${grab('escapeHtml')}\n${grab('renderMarkdown')}\nreturn renderMarkdown;`)();
+const block = (startMarker, endMarker) => {
+  const a = src.indexOf(startMarker);
+  const b = src.indexOf(endMarker, a);
+  if (a < 0 || b < 0) throw new Error(`missing block ${startMarker}`);
+  return src.slice(a, b);
+};
+// Obsidian helpers live between the escapeHtml and renderMarkdown definitions.
+const obsidianHelpers = block('// ── Obsidian deep links', 'function renderMarkdown(')
+  .replace(/localStorage\.getItem\('hm_obsidian_vault'\)/, 'null')
+  .replace(/localStorage\.setItem\([^)]*\);/, '');
+const renderMarkdown = new Function(`${grab('escapeHtml')}\n${obsidianHelpers}\n${grab('renderMarkdown')}\nreturn renderMarkdown;`)();
 
-const anchors = (html) => [...html.matchAll(/<a href="([^"]*)"[^>]*>(.*?)<\/a>/g)].map((m) => [m[1], m[2]]);
+const anchors = (html) => [...html.matchAll(/<a\b[^>]*?\bhref="([^"]*)"[^>]*>(.*?)<\/a>/g)].map((m) => [m[1], m[2]]);
 const cases = [
   ['[Apple](https://developer.apple.com/register) for details.', [['https://developer.apple.com/register', 'Apple']]],
   ['Bare: https://hermes-agent.nousresearch.com/mobile and more', [['https://hermes-agent.nousresearch.com/mobile', 'https://hermes-agent.nousresearch.com/mobile']]],
@@ -32,6 +42,14 @@ const cases = [
   ['No links: javascript:alert(1) and ftp://x', []],
   ['[evil](javascript:alert(1))', []],
   ['"https://example.com/quoted"', [['https://example.com/quoted', 'https://example.com/quoted']]],
+  // Obsidian
+  ['See [[2026-12-09 - Grayson Zulauf - Heron]] for notes', [['obsidian://open?vault=tmattimore&amp;file=2026-12-09%20-%20Grayson%20Zulauf%20-%20Heron', '2026-12-09 - Grayson Zulauf - Heron']]],
+  ['Plan: [[20-areas/Planning/2026-W50|2026-W50]]', [['obsidian://open?vault=tmattimore&amp;file=20-areas%2FPlanning%2F2026-W50', '2026-W50']]],
+  ['Goals [[20-areas/Planning/2026-W50#🎯 Top 3 Weekly Goals]]', [['obsidian://open?vault=tmattimore&amp;file=20-areas%2FPlanning%2F2026-W50%23%F0%9F%8E%AF%20Top%203%20Weekly%20Goals', '2026-W50']]],
+  ['Q&A [[Notes & Ideas]]', [['obsidian://open?vault=tmattimore&amp;file=Notes%20%26%20Ideas', 'Notes &amp; Ideas']]],
+  ['Updated: obsidian://open?vault=tmattimore&file=20-areas%2FJob%20Search%2FMarket%20%26%20Interview%20Signal%20Log', [['obsidian://open?vault=tmattimore&amp;file=20-areas%2FJob%20Search%2FMarket%20%26%20Interview%20Signal%20Log', '📝 Market &amp; Interview Signal Log']]],
+  ['`[[not a link in code]]`', []],
+  ['[[evil"><script>x</script>]]', [['obsidian://open?vault=tmattimore&amp;file=evil%22%3E%3Cscript%3Ex%3C%2Fscript%3E', 'script&gt;']]],
   ['[**bold**](https://example.com/bold-label)', [['https://example.com/bold-label', '<strong>bold</strong>']]],
   ['See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) for info', [['https://en.wikipedia.org/wiki/Foo_(bar)', 'Foo']]],
   ['Email mailto:boss@example.com or [call](tel:+15551234567)', [['mailto:boss@example.com', 'mailto:boss@example.com'], ['tel:+15551234567', 'call']]],

@@ -332,6 +332,9 @@ html, body {
   white-space: pre-wrap;
 }
 .msg.user .msg-bubble a { color: var(--accent); text-decoration: underline; }
+/* Obsidian deep links: purple tint so it's clear they leave for the Obsidian app */
+a.obsidian-link { color: #8b6cef; text-decoration: none; border-bottom: 1px dotted currentColor; }
+a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: #8b6cef; text-decoration: none; }
 .msg.assistant .msg-bubble {
   max-width: 100%;
   background: transparent;

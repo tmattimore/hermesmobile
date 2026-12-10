@@ -65,6 +65,23 @@ check('normal fuzzy match accepted', roadmapRefs.length === 1 && roadmapRefs[0].
 const unrelatedRefs = findRefs('Buy milk and eggs from grocery store', date, date);
 check('unrelated task rejected', unrelatedRefs.length === 0, JSON.stringify(unrelatedRefs));
 
+// 5. Meeting-note resolution for "— <meeting title>" suffixes
+const { resolveMeetingNote } = await import('../server/inbox.mjs');
+fs.mkdirSync(path.join(vault, '60-meetings'), { recursive: true });
+for (const n of ['2026-12-09 - Grayson Zulauf - Heron', '2026-12-08 - Weekly Sync', '2026-12-09 - Weekly Sync', '2026-12-01 - Dup', '2026-12-02 - Dup']) {
+  fs.writeFileSync(path.join(vault, '60-meetings', `${n}.md`), '# x\n');
+}
+let mt = resolveMeetingNote('(Thomas) Send blurb — Grayson Zulauf - Heron', '', date);
+check('meeting: unique title resolves', mt?.target === '60-meetings/2026-12-09 - Grayson Zulauf - Heron', JSON.stringify(mt));
+mt = resolveMeetingNote('Prep — Weekly Sync', '', '2026-12-08');
+check('meeting: same-day file wins among duplicates', mt?.target === '60-meetings/2026-12-08 - Weekly Sync', JSON.stringify(mt));
+mt = resolveMeetingNote('Prep — Dup', '', date);
+check('meeting: ambiguous title (no same-day) → null', mt === null, JSON.stringify(mt));
+mt = resolveMeetingNote('Send blurb — Nonexistent Meeting', '', date);
+check('meeting: unknown title → null', mt === null, JSON.stringify(mt));
+mt = resolveMeetingNote('Send blurb — Grayson Zulauf - Heron', '- [ ] Send blurb — [[2026-12-09 - Grayson Zulauf - Heron]]', date);
+check('meeting: prefers wikilink already on the daily-note line', mt?.target === '2026-12-09 - Grayson Zulauf - Heron', JSON.stringify(mt));
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log(fail ? `${fail} failed` : 'all passed');
 process.exit(fail ? 1 : 0);

@@ -13,11 +13,15 @@ import crypto from 'node:crypto';
 const HOME = process.env.HOME || '';
 const CRON_DIR = process.env.HERMES_CRON_DIR || path.join(HOME, '.hermes', 'cron');
 const VAULT = process.env.HERMES_VAULT || path.join(HOME, 'Obsidian', 'tmattimore');
+// Obsidian identifies vaults by folder name in obsidian://open?vault=…
+const VAULT_NAME = process.env.HERMES_VAULT_NAME || path.basename(VAULT);
+export { VAULT_NAME };
 const DAILY_REL = 'daily-notes';
 const LOOKBACK_DAYS = Number(process.env.HERMES_INBOX_DAYS || 14);
 const MAX_ITEMS = 80;
 const MAX_CACHE_ENTRIES = 500;
 const FILE_RE = /^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\.md$/;
+const MEETINGS_REL = '60-meetings';
 const DAILY_FILE_RE = /^daily-notes\/\d{4}-\d{2}-\d{2}\.md$/;
 const TASK_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+\[( |x|X)\]\s+(.*)$/;
 const LIST_RE = /^(\s*)(?:[-*+•]|\d+[.)])\s+(?!\[[ xX]\])(.+)$/;
@@ -186,6 +190,42 @@ function dailyNote(date) {
   return parsed ? { rel, ...parsed } : null;
 }
 
+// ── Meeting-note links: "… — Grayson Zulauf - Heron" → [[2026-12-09 - Grayson Zulauf - Heron]] ──
+let meetingIndex = { mtimeMs: -1, names: [] };
+function meetingNames() {
+  const dir = path.join(VAULT, MEETINGS_REL);
+  let st;
+  try { st = fs.statSync(dir); } catch { return []; }
+  if (st.mtimeMs !== meetingIndex.mtimeMs) {
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.md')).map((n) => n.slice(0, -3)); } catch {}
+    meetingIndex = { mtimeMs: st.mtimeMs, names };
+  }
+  return meetingIndex.names;
+}
+
+const stripDatePrefix = (s) => String(s).replace(/^\d{4}-\d{2}-\d{2}\s+-\s+/, '');
+
+/**
+ * Resolve the trailing "— <meeting title>" of a task line to a vault note. Prefers a wikilink already
+ * on the matched daily-note line; otherwise a unique 60-meetings/ file whose title matches exactly
+ * (same-date file wins ties). Returns { title, target } or null.
+ */
+export function resolveMeetingNote(text, refLine, date) {
+  const m = String(text || '').match(/\s[—–]\s+([^—–[\]]{3,120})\s*$/);
+  if (!m) return null;
+  const title = m[1].trim();
+  const wanted = title.toLowerCase();
+  for (const w of String(refLine || '').matchAll(/\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]/g)) {
+    const target = w[1].trim();
+    if (stripDatePrefix(target.split('/').pop()).toLowerCase() === wanted) return { title, target };
+  }
+  const hits = meetingNames().filter((n) => stripDatePrefix(n).toLowerCase() === wanted);
+  const sameDay = hits.filter((n) => n.startsWith(`${date} - `));
+  const pick = sameDay.length === 1 ? sameDay[0] : hits.length === 1 ? hits[0] : null;
+  return pick ? { title, target: `${MEETINGS_REL}/${pick}` } : null;
+}
+
 /** Best matching checkbox line in each daily note from the message's date through today. */
 export function findRefs(text, fromDate, today) {
   const want = tokens(text);
@@ -239,12 +279,13 @@ function buildItem(jobId, jobName, fileName, today, st) {
     if (!t && !l) return;
     const text = t ? t[3] : l[2];
     const refs = findRefs(text, date, today);
+    const meeting = resolveMeetingNote(text, refs.length ? refs[refs.length - 1].text : '', date);
     if (refs.length) {
       // Live state = the most recent daily note that carries this line (rollover moves it forward).
-      tasks.push({ line: i, kind: t ? 'checkbox' : 'list', source: 'vault', checked: refs[refs.length - 1].checked, refs });
+      tasks.push({ line: i, kind: t ? 'checkbox' : 'list', source: 'vault', checked: refs[refs.length - 1].checked, refs, meeting });
     } else if (t) {
       const key = `${id}#${i}`;
-      tasks.push({ line: i, kind: 'checkbox', source: 'local', checked: key in local ? !!local[key] : t[2] !== ' ', refs: [] });
+      tasks.push({ line: i, kind: 'checkbox', source: 'local', checked: key in local ? !!local[key] : t[2] !== ' ', refs: [], meeting });
     }
   });
   return {
@@ -255,6 +296,7 @@ function buildItem(jobId, jobName, fileName, today, st) {
     date,
     body,
     tasks,
+    vault: VAULT_NAME,
     read: !!st.read?.[id],
     done: !!st.done?.[id],
   };

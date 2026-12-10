@@ -79,6 +79,45 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+// ── Obsidian deep links ───────────────────────────────────────────────
+// [[Note]], [[Note|label]], [[Note#Heading]] → obsidian://open?vault=…&file=…; the vault name comes from
+// the server (/api/mobile/vault) and is cached so renders before it loads still produce links.
+let obsidianVault = localStorage.getItem('hm_obsidian_vault') || 'tmattimore';
+function setObsidianVault(name) {
+  if (!name) return;
+  obsidianVault = name;
+  localStorage.setItem('hm_obsidian_vault', name);
+}
+function obsidianUrl(target) {
+  const file = String(target || '').replace(/\.md$/i, '').trim();
+  return `obsidian://open?vault=${encodeURIComponent(obsidianVault)}&file=${encodeURIComponent(file)}`;
+}
+// Called on HTML-escaped text: wikilink names can't contain [ ] | # so escaping doesn't affect them,
+// but `&amp;` etc. must be decoded back before building the URL.
+function unescapeHtml(s) {
+  return String(s).replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+}
+const WIKILINK_RE = /\[\[([^\[\]|#\n]+)(?:#([^\[\]|\n]*))?(?:\|([^\[\]\n]+))?\]\]/g;
+// Show "Market & Interview Signal Log" instead of a raw obsidian://open?vault=…&file=… URL.
+function obsidianLabel(escUrl) {
+  try {
+    const u = new URL(unescapeHtml(escUrl));
+    const file = u.searchParams.get('file') || u.searchParams.get('path') || '';
+    const name = file.split('/').pop().replace(/\.md$/i, '');
+    return name ? `📝 ${escapeHtml(name)}` : escUrl;
+  } catch {
+    return escUrl;
+  }
+}
+function wikilinkHtml(escTarget, escHeading, escLabel) {
+  const target = unescapeHtml(escTarget).trim();
+  // Label = alias, else the note name (last path segment of the *unescaped* target, re-escaped) —
+  // splitting the escaped string on "/" would cut through entities like &lt;/script&gt;.
+  const label = escLabel ? escLabel.trim() : escapeHtml(target.split('/').pop());
+  const file = escHeading ? `${target}#${unescapeHtml(escHeading).trim()}` : target;
+  return `<a class="obsidian-link" href="${escapeHtml(obsidianUrl(file))}">${label}</a>`;
+}
+
 function renderMarkdown(raw) {
   const src = String(raw || '');
   // Extract fenced code blocks first so inline/table rules don't touch them
@@ -145,7 +184,7 @@ function renderMarkdown(raw) {
         continue;
       }
       const href = input.slice(closeBracket + 2, p);
-      if (/^(?:https?:\/\/|mailto:|tel:)/i.test(href)) {
+      if (/^(?:https?:\/\/|mailto:|tel:|obsidian:\/\/)/i.test(href)) {
         out += input.slice(i, openBracket) + stashLink(href, formatEmphasis(label));
         i = p + 1;
       } else {
@@ -164,8 +203,13 @@ function renderMarkdown(raw) {
     const stashLink = (href, label) => {
       const idx = links.length;
       const isWeb = /^https?:\/\//i.test(href);
-      const attrs = isWeb ? ' target="_blank" rel="noopener noreferrer"' : '';
+      const attrs = isWeb ? ' target="_blank" rel="noopener noreferrer"' : /^obsidian:/i.test(href) ? ' class="obsidian-link"' : '';
       links.push(`<a href="${href}"${attrs}>${label}</a>`);
+      return `\u0000LINK${idx}\u0000`;
+    };
+    const stashRaw = (html) => {
+      const idx = links.length;
+      links.push(html);
       return `\u0000LINK${idx}\u0000`;
     };
     const stashCode = (html) => {
@@ -174,23 +218,29 @@ function renderMarkdown(raw) {
       return `\u0000CODE${idx}\u0000`;
     };
 
+    // 0. Inline code that isn't a bare URL is literal: stash it first so wikilinks/links inside stay text.
+    s = s.replace(/`([^`\n]+)`/g, (m, inner) => (
+      /^(?:https?:\/\/|mailto:|tel:|obsidian:\/\/)[^\s`]+$/i.test(inner) ? m : stashCode(`<code>${inner}</code>`)
+    ));
+    // 0b. Obsidian [[wikilinks]] (before markdown links so the inner [..] isn't misread)
+    s = s.replace(WIKILINK_RE, (_, t, h, l) => stashRaw(wikilinkHtml(t, h, l)));
     // 1. Markdown links [label](url) with balanced parens and emphasis in label
     s = replaceMarkdownLinks(s, stashLink);
-    // 2. <https://…>, <mailto:…>, <tel:…> autolinks (already HTML-escaped)
-    s = s.replace(/&lt;((?:https?:\/\/|mailto:|tel:)[^\s]+?)&gt;/gi, (_, href) => stashLink(href, href));
-    // 3. Inline code: if the entire span is a URL, make it a clickable code link; otherwise stash so emphasis/linkify skip it
+    // 2. <https://…>, <mailto:…>, <tel:…>, <obsidian://…> autolinks (already HTML-escaped)
+    s = s.replace(/&lt;((?:https?:\/\/|mailto:|tel:|obsidian:\/\/)[^\s]+?)&gt;/gi, (_, href) => stashLink(href, href));
+    // 3. Inline code holding just a URL → clickable code link
     s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
-      if (/^(?:https?:\/\/|mailto:|tel:)[^\s`]+$/i.test(inner)) {
+      if (/^(?:https?:\/\/|mailto:|tel:|obsidian:\/\/)[^\s`]+$/i.test(inner)) {
         return stashLink(inner, `<code>${inner}</code>`);
       }
       return stashCode(`<code>${inner}</code>`);
     });
-    // 4. Bare URLs, www. hosts, mailto:, and tel:
-    s = s.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.|mailto:|tel:)[^\s<\u0000]+)/gi, (_, pre, url) => {
+    // 4. Bare URLs, www. hosts, mailto:, tel:, obsidian://
+    s = s.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.|mailto:|tel:|obsidian:\/\/)[^\s<\u0000]+)/gi, (_, pre, url) => {
       const [u, trail] = splitTrail(url);
-      if (!u || /^(?:https?:\/\/|www\.|mailto:|tel:)$/i.test(u)) return pre + url;
+      if (!u || /^(?:https?:\/\/|www\.|mailto:|tel:|obsidian:\/\/)$/i.test(u)) return pre + url;
       const href = /^www\./i.test(u) ? `https://${u}` : u;
-      return pre + stashLink(href, u) + trail;
+      return pre + stashLink(href, /^obsidian:/i.test(u) ? obsidianLabel(u) : u) + trail;
     });
     // 5. Bold & italic
     s = formatEmphasis(s);
@@ -344,13 +394,15 @@ function linkifyPlainText(raw) {
       return [u, trail];
     }
   };
-  return escaped.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.|mailto:|tel:)[^\s<]+)/gi, (_, pre, url) => {
+  const withWiki = escaped.replace(WIKILINK_RE, (_, t, h, l) => wikilinkHtml(t, h, l));
+  return withWiki.replace(/(^|[\s(\[*_~|>]|&quot;)((?:https?:\/\/|www\.|mailto:|tel:|obsidian:\/\/)[^\s<]+)/gi, (_, pre, url) => {
     const [u, trail] = splitTrail(url);
-    if (!u || /^(?:https?:\/\/|www\.|mailto:|tel:)$/i.test(u)) return pre + url;
+    if (!u || /^(?:https?:\/\/|www\.|mailto:|tel:|obsidian:\/\/)$/i.test(u)) return pre + url;
     const href = /^www\./i.test(u) ? `https://${u}` : u;
     const isWeb = /^https?:\/\//i.test(href);
-    const attrs = isWeb ? ' target="_blank" rel="noopener noreferrer"' : '';
-    return `${pre}<a href="${href}"${attrs}>${u}</a>${trail}`;
+    const isObs = /^obsidian:/i.test(href);
+    const attrs = isWeb ? ' target="_blank" rel="noopener noreferrer"' : isObs ? ' class="obsidian-link"' : '';
+    return `${pre}<a href="${href}"${attrs}>${isObs ? obsidianLabel(u) : u}</a>${trail}`;
   });
 }
 
@@ -2747,6 +2799,7 @@ async function loadInbox(view = inbox.view, { fromPoll = false } = {}) {
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
     if (seq !== inbox.reqSeq || view !== inbox.view) return;
+    if (d.items?.[0]?.vault) setObsidianVault(d.items[0].vault);
     inbox.items = d.items || [];
     updateInboxBadge(d.unread || 0);
     if (!$('inbox-sheet').classList.contains('hidden')) {
@@ -2801,13 +2854,21 @@ function inboxBodyEl(item) {
     box.checked = !!task.checked;
     const span = document.createElement('span');
     span.className = 'inbox-task-text';
-    span.innerHTML = renderMarkdown(text).replace(/^<p>|<\/p>$/g, '');
-    const tag = document.createElement('span');
+    // Plain "— Meeting Title" suffix → link to the meeting note when the server resolved it uniquely.
+    let taskMd = text;
+    if (task.meeting?.target && !/\[\[/.test(text)) {
+      const suffix = new RegExp(`\\s[—–]\\s+${task.meeting.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`);
+      taskMd = text.replace(suffix, ` — [[${task.meeting.target}|${task.meeting.title}]]`);
+    }
+    span.innerHTML = renderMarkdown(taskMd).replace(/^<p>|<\/p>$/g, '');
+    const tag = document.createElement(task.source === 'vault' ? 'a' : 'span');
     tag.className = 'inbox-task-src';
     if (task.source === 'vault') {
       const ref = task.refs[task.refs.length - 1];
       tag.textContent = ref.date ? `note ${ref.date.slice(5)}` : 'daily note';
-      tag.title = `Checks ${ref.file}`;
+      tag.title = `Open ${ref.file} in Obsidian`;
+      tag.href = obsidianUrl(ref.file);
+      tag.classList.add('obsidian-link');
     } else {
       tag.textContent = 'here only';
       tag.title = 'Not found in a daily note — tracked in the app only';
@@ -3154,6 +3215,7 @@ function initUI() {
   $('btn-new-chat').onclick = startNewChat;
 
   $('btn-inbox').onclick = openInbox;
+  fetch('/api/mobile/vault').then((r) => (r.ok ? r.json() : null)).then((d) => setObsidianVault(d?.name)).catch(() => {});
   $('inbox-tab-inbox').onclick = () => setInboxView('inbox');
   $('inbox-tab-done').onclick = () => setInboxView('done');
   loadInbox('inbox');
