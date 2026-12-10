@@ -2338,6 +2338,270 @@ function closeOverlays() {
   $('model-sheet').classList.add('hidden');
   $('mcp-sheet').classList.add('hidden');
   $('feedback-sheet').classList.add('hidden');
+  $('inbox-sheet').classList.add('hidden');
+}
+
+// ── Inbox: Signal deliveries with live daily-note checkboxes ──────────
+const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null };
+
+function inboxTimeLabel(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (d.toDateString() === now.toDateString()) return time;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `Yesterday ${time}`;
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function updateInboxBadge(n) {
+  inbox.unread = n;
+  const btn = $('btn-inbox');
+  if (!btn) return;
+  let badge = btn.querySelector('.menu-badge');
+  if (n > 0) {
+    if (!badge) { badge = document.createElement('span'); badge.className = 'menu-badge'; btn.appendChild(badge); }
+    badge.textContent = n > 9 ? '9+' : String(n);
+  } else if (badge) badge.remove();
+}
+
+async function loadInbox(view = inbox.view) {
+  inbox.loading = true;
+  try {
+    const r = await fetch(`/api/mobile/inbox?view=${view}`, { cache: 'no-store' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    inbox.items = d.items || [];
+    updateInboxBadge(d.unread || 0);
+    if (!$('inbox-sheet').classList.contains('hidden')) renderInbox();
+  } catch (e) {
+    if (!$('inbox-sheet').classList.contains('hidden')) $('inbox-status').textContent = 'Couldn’t load inbox: ' + e.message;
+  } finally {
+    inbox.loading = false;
+  }
+}
+
+async function inboxMark(ids, flags) {
+  const r = await fetch('/api/mobile/inbox/mark', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, ...flags }),
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+}
+
+// Render a message body: markdown for prose, real checkboxes for task lines.
+function inboxBodyEl(item) {
+  const wrap = document.createElement('div');
+  wrap.className = 'inbox-body md';
+  const taskByLine = new Map(item.tasks.map((t) => [t.line, t]));
+  const lines = item.body.split('\n');
+  let buf = [];
+  const flush = () => {
+    if (!buf.length) return;
+    const div = document.createElement('div');
+    div.innerHTML = renderMarkdown(buf.join('\n'));
+    wrap.appendChild(div);
+    buf = [];
+  };
+  lines.forEach((line, i) => {
+    const task = taskByLine.get(i);
+    if (!task) { buf.push(line); return; }
+    flush();
+    const text = line
+      .replace(/^\s*(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '')
+      .trim();
+    const row = document.createElement('label');
+    row.className = 'inbox-task' + (task.checked ? ' checked' : '');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = !!task.checked;
+    const span = document.createElement('span');
+    span.className = 'inbox-task-text';
+    span.innerHTML = renderMarkdown(text).replace(/^<p>|<\/p>$/g, '');
+    const tag = document.createElement('span');
+    tag.className = 'inbox-task-src';
+    if (task.source === 'vault') {
+      const ref = task.refs[task.refs.length - 1];
+      tag.textContent = ref.date ? `note ${ref.date.slice(5)}` : 'daily note';
+      tag.title = `Checks ${ref.file}`;
+    } else {
+      tag.textContent = 'here only';
+      tag.title = 'Not found in a daily note — tracked in the app only';
+    }
+    box.addEventListener('change', async () => {
+      const want = box.checked;
+      row.classList.toggle('checked', want);
+      box.disabled = true;
+      try {
+        const r = await fetch('/api/mobile/inbox/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: item.id, line: i, checked: want }),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        task.checked = want;
+        if (navigator.vibrate) navigator.vibrate(8);
+        if (d.source === 'vault') showToast(`${want ? '✓ Checked' : 'Unchecked'} in ${d.file.replace('daily-notes/', '').replace('.md', '')}`, 1400);
+        updateInboxCardProgress(item);
+      } catch (e) {
+        box.checked = !want;
+        row.classList.toggle('checked', !want);
+        showToast('Couldn’t update: ' + e.message, 3000);
+      } finally {
+        box.disabled = false;
+      }
+    });
+    row.append(box, span, tag);
+    wrap.appendChild(row);
+  });
+  flush();
+  return wrap;
+}
+
+function updateInboxCardProgress(item) {
+  const card = document.querySelector(`.inbox-card[data-id="${CSS.escape(item.id)}"]`);
+  const el = card?.querySelector('.inbox-progress');
+  if (!el) return;
+  const total = item.tasks.length;
+  const done = item.tasks.filter((t) => t.checked).length;
+  el.textContent = total ? `${done}/${total}` : '';
+  el.classList.toggle('complete', total > 0 && done === total);
+}
+
+function renderInbox() {
+  const list = $('inbox-list');
+  list.innerHTML = '';
+  $('inbox-tab-inbox').classList.toggle('active', inbox.view === 'inbox');
+  $('inbox-tab-done').classList.toggle('active', inbox.view === 'done');
+  const items = inbox.items;
+  $('inbox-status').textContent = inbox.view === 'inbox'
+    ? (items.length ? `${inbox.unread} new · ${items.length} in inbox · tap a card to expand, swipe or ✓ to archive` : '')
+    : (items.length ? `${items.length} done` : '');
+  if (!items.length) {
+    list.innerHTML = `<div class="inbox-empty">${inbox.view === 'inbox' ? 'Inbox zero. 🎉' : 'Nothing archived yet.'}</div>`;
+    return;
+  }
+  let lastDay = '';
+  for (const item of items) {
+    const day = new Date(item.ts).toDateString();
+    if (day !== lastDay) {
+      lastDay = day;
+      const h = document.createElement('div');
+      h.className = 'inbox-day';
+      const today = new Date().toDateString();
+      h.textContent = day === today ? 'Today' : new Date(item.ts).toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
+      list.appendChild(h);
+    }
+    const unread = !item.read && !item.done;
+    const card = document.createElement('article');
+    card.className = 'inbox-card' + (unread ? ' unread' : '');
+    card.dataset.id = item.id;
+    const total = item.tasks.length;
+    const done = item.tasks.filter((t) => t.checked).length;
+    const preview = item.body.replace(/[#*_`>|\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    card.innerHTML = `
+      <div class="inbox-card-head">
+        ${unread ? '<span class="sess-dot unread"></span>' : ''}
+        <div class="inbox-card-title">${escapeHtml(item.job_name)}</div>
+        <span class="inbox-progress${total && done === total ? ' complete' : ''}">${total ? `${done}/${total}` : ''}</span>
+        <span class="inbox-time">${escapeHtml(inboxTimeLabel(item.ts))}</span>
+        <button class="inbox-archive" aria-label="${item.done ? 'Move to inbox' : 'Mark done'}" title="${item.done ? 'Move to inbox' : 'Mark done'}">${item.done ? '↩' : '✓'}</button>
+      </div>
+      <div class="inbox-preview">${escapeHtml(preview)}</div>`;
+    const expand = () => {
+      if (card.classList.contains('open')) { card.classList.remove('open'); return; }
+      card.classList.add('open');
+      if (!card.querySelector('.inbox-body')) card.appendChild(inboxBodyEl(item));
+      if (unread && !item.read) {
+        item.read = true;
+        card.classList.remove('unread');
+        card.querySelector('.sess-dot')?.remove();
+        updateInboxBadge(Math.max(0, inbox.unread - 1));
+        inboxMark([item.id], { read: true }).catch(() => {});
+      }
+    };
+    card.querySelector('.inbox-card-head').addEventListener('click', (e) => {
+      if (e.target.closest('.inbox-archive')) return;
+      expand();
+    });
+    card.querySelector('.inbox-preview').addEventListener('click', expand);
+    card.querySelector('.inbox-archive').addEventListener('click', (e) => {
+      e.stopPropagation();
+      archiveInboxItem(item, card);
+    });
+    attachSwipeToArchive(card, () => archiveInboxItem(item, card));
+    list.appendChild(card);
+  }
+}
+
+async function archiveInboxItem(item, card) {
+  const toDone = !item.done;
+  card.classList.add('leaving');
+  try {
+    await inboxMark([item.id], { done: toDone, read: true });
+    setTimeout(() => {
+      inbox.items = inbox.items.filter((x) => x.id !== item.id);
+      if (!item.read && toDone) updateInboxBadge(Math.max(0, inbox.unread - 1));
+      renderInbox();
+    }, 180);
+    showToast(toDone ? 'Done' : 'Moved to inbox', 1200);
+  } catch (e) {
+    card.classList.remove('leaving');
+    showToast('Couldn’t update: ' + e.message, 2500);
+  }
+}
+
+// Superhuman-style: swipe a card left or right past 90px to archive it.
+function attachSwipeToArchive(card, onArchive) {
+  let x0 = 0, y0 = 0, dx = 0, active = false, decided = false;
+  card.addEventListener('touchstart', (e) => {
+    if (e.target.closest('input, a, button, .inbox-body')) return;
+    const t = e.touches[0];
+    x0 = t.clientX; y0 = t.clientY; dx = 0; active = true; decided = false;
+  }, { passive: true });
+  card.addEventListener('touchmove', (e) => {
+    if (!active) return;
+    const t = e.touches[0];
+    const mx = t.clientX - x0, my = t.clientY - y0;
+    if (!decided) {
+      if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
+      decided = true;
+      if (Math.abs(my) > Math.abs(mx)) { active = false; return; } // vertical scroll wins
+    }
+    dx = mx;
+    card.style.transform = `translateX(${dx}px)`;
+    card.classList.toggle('swipe-ready', Math.abs(dx) > 90);
+  }, { passive: true });
+  const end = () => {
+    if (!active) return;
+    active = false;
+    card.style.transform = '';
+    card.classList.remove('swipe-ready');
+    if (Math.abs(dx) > 90) onArchive();
+  };
+  card.addEventListener('touchend', end);
+  card.addEventListener('touchcancel', end);
+}
+
+function openInbox() {
+  closeOverlays();
+  openSheet('inbox-sheet');
+  $('inbox-status').textContent = 'Loading…';
+  if (!inbox.items.length) $('inbox-list').innerHTML = '';
+  else renderInbox();
+  loadInbox();
+}
+
+function setInboxView(view) {
+  if (inbox.view === view) return;
+  inbox.view = view;
+  inbox.items = [];
+  $('inbox-list').innerHTML = '';
+  $('inbox-status').textContent = 'Loading…';
+  renderInbox();
+  loadInbox(view);
 }
 
 // ── Shake to Give Feedback (iOS DeviceMotion) ─────────────────────────
@@ -2491,6 +2755,14 @@ function initUI() {
   };
 
   $('btn-new-chat').onclick = startNewChat;
+
+  $('btn-inbox').onclick = openInbox;
+  $('inbox-tab-inbox').onclick = () => setInboxView('inbox');
+  $('inbox-tab-done').onclick = () => setInboxView('done');
+  loadInbox('inbox');
+  // Keep the badge fresh: poll every 2 min while visible, and on return to the app.
+  inbox.pollTimer = setInterval(() => { if (document.visibilityState === 'visible') loadInbox(); }, 120000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadInbox(); });
 
   // Native shell (ios-app): hands-free voice mode runs natively so it survives screen lock.
   if (window.HERMES_NATIVE?.voice && window.ReactNativeWebView) {

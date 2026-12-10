@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { listInbox, getItem, setDailyCheckbox } from './inbox.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -404,6 +405,76 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(405, { 'content-type': 'application/json', ...SECURITY_HEADERS });
     res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+
+  // ── Inbox: Signal deliveries with checkboxes wired to daily-note lines ──
+  if (urlPath.startsWith('/api/mobile/inbox')) {
+    const sendJson = (status, payload) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS });
+      res.end(JSON.stringify(payload));
+    };
+    if (urlPath === '/api/mobile/inbox' && req.method === 'GET') {
+      try {
+        const st = readMobileState();
+        // First open: don't flood the badge with two weeks of history — only the last day is "new".
+        if (!st.inbox?.read_before) {
+          st.inbox = { ...(st.inbox || {}), read_before: Date.now() - 24 * 3600 * 1000 };
+          writeMobileState(st);
+        }
+        const view = new URL(req.url, 'http://x').searchParams.get('view') === 'done' ? 'done' : 'inbox';
+        sendJson(200, listInbox(st, view));
+      } catch (e) {
+        sendJson(500, { error: 'Failed to read inbox', detail: e.message });
+      }
+      return;
+    }
+    if (urlPath === '/api/mobile/inbox/mark' && req.method === 'POST') {
+      readJsonBody(req).then((body) => {
+        const ids = (Array.isArray(body.ids) ? body.ids : [body.id]).map(String).filter((s) => /^[\w-]{4,64}\/[\d_-]{19}$/.test(s)).slice(0, 200);
+        const st = readMobileState();
+        st.inbox = st.inbox || {};
+        for (const key of ['read', 'done']) {
+          if (typeof body[key] !== 'boolean') continue;
+          st.inbox[key] = st.inbox[key] || {};
+          for (const id of ids) {
+            if (body[key]) st.inbox[key][id] = Date.now();
+            else delete st.inbox[key][id];
+          }
+        }
+        // Bound: forget flags for items older than the lookback window.
+        const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+        for (const key of ['read', 'done']) {
+          for (const [id, t] of Object.entries(st.inbox[key] || {})) if (t < cutoff) delete st.inbox[key][id];
+        }
+        writeMobileState(st);
+        sendJson(200, { ok: true });
+      }).catch((e) => sendJson(400, { error: e.message }));
+      return;
+    }
+    if (urlPath === '/api/mobile/inbox/check' && req.method === 'POST') {
+      readJsonBody(req).then((body) => {
+        const st = readMobileState();
+        const item = getItem(st, body.id);
+        if (!item) return sendJson(404, { error: 'Message not found' });
+        const task = item.tasks.find((t) => t.line === Number(body.line));
+        if (!task) return sendJson(404, { error: 'Not a checkable line' });
+        const checked = !!body.checked;
+        if (task.source === 'vault') {
+          // Flip the line where it lives now (rollover carries it forward to the newest note).
+          const ref = task.refs[task.refs.length - 1];
+          const r = setDailyCheckbox(ref, checked);
+          return sendJson(200, { ok: true, source: 'vault', checked, file: r.file, changed: r.changed });
+        }
+        st.inbox = st.inbox || {};
+        st.inbox.checks = st.inbox.checks || {};
+        st.inbox.checks[`${item.id}#${task.line}`] = checked;
+        writeMobileState(st);
+        return sendJson(200, { ok: true, source: 'local', checked });
+      }).catch((e) => sendJson(409, { error: e.message }));
+      return;
+    }
+    sendJson(405, { error: 'Method not allowed' });
     return;
   }
 
