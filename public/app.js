@@ -213,10 +213,23 @@ function resetStream(reason = '') {
   updateSendButtons();
 }
 
-function clearServerRequests(sendDeny = false) {
-  const items = state.serverRequests.splice(0);
+function clearServerRequests(sendDeny = false, onlySid = null) {
+  let removed;
+  if (onlySid) {
+    removed = [];
+    state.serverRequests = state.serverRequests.filter((item) => {
+      const reqSid = item.msg?.params?.session_id || '';
+      if (reqSid && reqSid === onlySid) {
+        removed.push(item);
+        return false;
+      }
+      return true;
+    });
+  } else {
+    removed = state.serverRequests.splice(0);
+  }
   if (sendDeny) {
-    for (const item of items) {
+    for (const item of removed) {
       try {
         if (item.ws && item.ws.readyState === WebSocket.OPEN) {
           item.ws.send(JSON.stringify({ jsonrpc: '2.0', id: item.msg.id, result: { choice: 'deny' } }));
@@ -224,7 +237,7 @@ function clearServerRequests(sendDeny = false) {
       } catch {}
     }
   }
-  $('action-banner')?.classList.add('hidden');
+  renderNextServerRequest();
 }
 
 // ── JSON-RPC over WebSocket ───────────────────────────────────────────
@@ -1061,11 +1074,20 @@ function extractMessageText(m) {
   return '';
 }
 
+function isHiddenInternalMessage(m) {
+  if (!m) return true;
+  if (m.display_kind === 'hidden' || m._compressed_summary === true || m._compressed_summary === 1) return true;
+  const txt = extractMessageText(m).trim();
+  return /^\[PRIOR CONTEXT\b/i.test(txt) || /^<context_summary>/i.test(txt);
+}
+
 function renderHistory(messages) {
   revokeAllBlobUrls();
   const box = $('messages');
   box.innerHTML = '';
-  const visible = (messages || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && extractMessageText(m).trim());
+  const visible = (messages || []).filter(
+    (m) => !isHiddenInternalMessage(m) && (m.role === 'user' || m.role === 'assistant') && extractMessageText(m).trim()
+  );
   if (visible.length === 0) {
     setHomeMode(true);
     return;
@@ -1746,7 +1768,7 @@ function parkActiveSession() {
   if (running) {
     state.bgSessions.set(sid, { storedId: state.activeStoredId, closeTimer: null });
   } else {
-    clearServerRequests(true);
+    clearServerRequests(true, sid);
     rpc('session.close', { session_id: sid }).catch(() => {});
   }
 }
@@ -1762,6 +1784,7 @@ function handleBgSessionEvent(sid, type, payload) {
   const bg = state.bgSessions.get(sid);
   if (type === 'message.complete' || type === 'error') {
     bg.done = true;
+    clearServerRequests(false, sid);
     const title = state.sessions.find((s) => s.id === bg.storedId)?.title || 'Background session';
     showToast(type === 'error' ? `${title}: error` : `✓ ${title} finished`, 3000);
     scheduleSessionsReload();
@@ -1942,6 +1965,16 @@ function finishStreamError(errText) {
   updateSendButtons();
 }
 
+function labelForRequestSession(reqSid) {
+  if (!reqSid) return '';
+  let storedId = reqSid;
+  if (reqSid === state.activeSessionId && state.activeStoredId) storedId = state.activeStoredId;
+  const bg = state.bgSessions.get(reqSid);
+  if (bg?.storedId) storedId = bg.storedId;
+  const s = findSessionRow(storedId);
+  return s?.title ? String(s.title).slice(0, 40) : '';
+}
+
 function renderNextServerRequest() {
   const banner = $('action-banner');
   const next = state.serverRequests[0];
@@ -1951,9 +1984,11 @@ function renderNextServerRequest() {
   }
   const { msg, ws } = next;
   const p = msg.params || {};
+  const srcLabel = labelForRequestSession(p.session_id || '');
+  const titleText = srcLabel ? `Approval Needed — ${srcLabel}` : 'Approval Needed';
   const queueNote = state.serverRequests.length > 1 ? ` (${state.serverRequests.length} pending)` : '';
   banner.innerHTML = `
-    <div class="action-title">Approval Needed${queueNote}</div>
+    <div class="action-title">${escapeHtml(titleText)}${queueNote}</div>
     <div class="action-body">${escapeHtml(p.command || p.description || JSON.stringify(p))}</div>
     <div class="action-buttons">
       <button class="pill-btn primary" id="act-allow">Allow Once</button>
@@ -1980,11 +2015,9 @@ function handleServerRequest(msg, ws) {
   const method = msg.method || '';
   if (method.includes('approval')) {
     state.serverRequests.push({ msg, ws });
-    if (state.serverRequests.length === 1) {
-      renderNextServerRequest();
-    } else {
-      renderNextServerRequest();
-    }
+    renderNextServerRequest();
+    const srcLabel = labelForRequestSession(msg.params?.session_id || '');
+    showToast(srcLabel ? `${srcLabel} needs approval` : 'Approval needed', 3500);
     return;
   }
   // Never leave unhandled server->client requests hanging the agent
@@ -2057,17 +2090,18 @@ async function startRecording() {
     recorder.onstop = async () => {
       stream.getTracks().forEach((t) => t.stop());
       state.mediaRecorder = null;
-      $('recording-bar').classList.add('hidden');
       $('btn-mic').classList.remove('recording');
-      if (state.recordingCancelled || state.mediaChunks.length === 0) return;
+      if (state.recordingCancelled || state.mediaChunks.length === 0) {
+        setRecordingBarMode('idle');
+        return;
+      }
 
       const blob = new Blob(state.mediaChunks, { type: recorder.mimeType || 'audio/mp4' });
       await transcribeBlob(blob);
     };
 
     recorder.start();
-    $('rec-label').textContent = 'Listening…';
-    $('recording-bar').classList.remove('hidden');
+    setRecordingBarMode('recording');
     $('btn-mic').classList.add('recording');
   } catch (e) {
     if (stream) stream.getTracks().forEach((t) => t.stop());
@@ -2075,6 +2109,60 @@ async function startRecording() {
     showToast(reason, 3200);
   } finally {
     state.mediaStarting = false;
+  }
+}
+
+let transcribeTimer = null;
+
+function setRecordingBarMode(mode) {
+  const bar = $('recording-bar');
+  const dot = bar?.querySelector('.rec-dot');
+  const spinner = bar?.querySelector('.rec-spinner');
+  const cancelBtn = $('btn-rec-cancel');
+  const stopBtn = $('btn-rec-stop');
+  const micBtn = $('btn-mic');
+  if (transcribeTimer) {
+    clearInterval(transcribeTimer);
+    transcribeTimer = null;
+  }
+  if (!bar) return;
+  if (mode === 'idle') {
+    bar.classList.add('hidden');
+    bar.classList.remove('transcribing');
+    dot?.classList.remove('hidden');
+    spinner?.classList.add('hidden');
+    cancelBtn?.classList.remove('hidden');
+    stopBtn?.classList.remove('hidden');
+    micBtn?.classList.remove('transcribing');
+    if (micBtn) micBtn.disabled = false;
+    return;
+  }
+  if (mode === 'recording') {
+    bar.classList.remove('hidden', 'transcribing');
+    dot?.classList.remove('hidden');
+    spinner?.classList.add('hidden');
+    cancelBtn?.classList.remove('hidden');
+    stopBtn?.classList.remove('hidden');
+    micBtn?.classList.remove('transcribing');
+    if (micBtn) micBtn.disabled = false;
+    $('rec-label').textContent = 'Listening…';
+    return;
+  }
+  if (mode === 'transcribing') {
+    const started = Date.now();
+    bar.classList.remove('hidden');
+    bar.classList.add('transcribing');
+    dot?.classList.add('hidden');
+    spinner?.classList.remove('hidden');
+    cancelBtn?.classList.add('hidden');
+    stopBtn?.classList.add('hidden');
+    micBtn?.classList.add('transcribing');
+    if (micBtn) micBtn.disabled = true;
+    $('rec-label').textContent = 'Transcribing voice note…';
+    transcribeTimer = setInterval(() => {
+      const s = Math.max(1, Math.floor((Date.now() - started) / 1000));
+      $('rec-label').textContent = `Transcribing voice note… (${s}s)`;
+    }, 1000);
   }
 }
 
@@ -2086,7 +2174,7 @@ function stopRecording(cancel = false) {
 }
 
 async function transcribeBlob(blob) {
-  showToast('Transcribing with Hermes STT…', 4000);
+  setRecordingBarMode('transcribing');
   try {
     const dataUrl = await fileToDataUrl(blob);
     const res = await fetch('/api/audio/transcribe', {
@@ -2104,20 +2192,26 @@ async function transcribeBlob(blob) {
     input.value = (input.value ? input.value + ' ' : '') + d.transcript.trim();
     autoResizeInput();
     updateSendButtons();
-    showToast('Transcribed');
+    showToast('Transcribed', 1600);
     if (state.voiceReadAloud) {
       sendPrompt();
     }
   } catch (e) {
     showToast('Transcription failed: ' + e.message, 3500);
+  } finally {
+    setRecordingBarMode('idle');
   }
 }
 
 async function speakText(rawText) {
   const clean = String(rawText || '')
     .replace(/```[\s\S]*?```/g, ' code block omitted. ')
-    .replace(/[`*_#>]/g, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/meet\.google\.com\/\S+/gi, 'Google Meet link')
+    .replace(/https?:\/\/[\w.-]*zoom\.us\/\S+/gi, 'Zoom link')
+    .replace(/https?:\/\/\S+/gi, 'link')
+    .replace(/[`*_#>]/g, '')
+    .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 2800);
   if (!clean) return;
