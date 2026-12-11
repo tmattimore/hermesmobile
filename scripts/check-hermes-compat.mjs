@@ -65,6 +65,36 @@ if (!pySrc) {
     else ok(`no refused config.set key '${key}'`);
   }
 
+  // Required params: canonical contracts declare required fields (no default) on *Params classes.
+  // Every rpc('<method>', {...}) call in the app must pass each one, or the gateway refuses it
+  // (e.g. session.interrupt without execution_generation → stale_generation).
+  const contractSrc = walk(path.join(HERMES_SRC, 'tui_gateway', 'contracts'), ['.py']).map(read).join('\n');
+  const classes = new Map();
+  for (const m of contractSrc.matchAll(/^class (\w+)\(([\w, ]+)\):\n((?:[ \t]+.*\n|\n)*)/gm)) {
+    const own = [...m[3].matchAll(/^    (\w+):\s*([^=\n]+?)\s*$/gm)]
+      .filter((f) => !/\bNone\b/.test(f[2]) && f[1] !== 'model_config')
+      .map((f) => f[1]);
+    classes.set(m[1], { bases: m[2].split(',').map((s) => s.trim()), own });
+  }
+  const required = (name, seen = new Set()) => {
+    if (seen.has(name) || !classes.has(name)) return [];
+    seen.add(name);
+    const c = classes.get(name);
+    return [...new Set([...c.bases.flatMap((b) => required(b, seen)), ...c.own])];
+  };
+  const contractFor = new Map();
+  for (const m of contractSrc.matchAll(/\(\s*['"]([a-z0-9_.]+)['"],\s*(\w+Params),/g)) contractFor.set(m[1], m[2]);
+  for (const m of contractSrc.matchAll(/canonical_method\(\s*['"]([a-z0-9_.]+)['"],\s*params=(\w+)/g)) if (!contractFor.has(m[1])) contractFor.set(m[1], m[2]);
+  for (const call of appSrc.matchAll(/\brpc\(\s*['"]([a-z0-9_.]+)['"]\s*,\s*(\{[^;]*?\})\s*[,)]/g)) {
+    const [, method, body] = call;
+    const cls = contractFor.get(method);
+    if (!cls) continue;
+    if (/\.\.\.\s*(params|opts|submitExtra|\w+Params)\b/.test(body) && !/session_id/.test(body)) continue; // built elsewhere
+    const missing = required(cls).filter((f) => !new RegExp(`\\b${f}\\b`).test(body));
+    if (missing.length) bad(`rpc ${method} call missing required ${missing.join(', ')} (contract ${cls}): ${body.replace(/\s+/g, ' ').slice(0, 90)}`);
+  }
+  ok(`required-param scan over ${contractFor.size} canonical contracts`);
+
   // Event types the app renders: warn if the gateway no longer emits the literal anywhere.
   const events = new Set([...read(path.join(ROOT, 'public', 'app.js')).matchAll(/type === '([a-z_]+\.[a-z_.]+)'/g)].map((m) => m[1]));
   for (const ev of [...events].sort()) {

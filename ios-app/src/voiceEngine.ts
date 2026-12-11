@@ -171,7 +171,13 @@ export class VoiceEngine {
     this.turnSeq++;
     this.stopPlayback();
     if (this.sessionId && (this.phase === 'thinking' || this.phase === 'speaking')) {
-      this.client.rpc('session.interrupt', { session_id: this.sessionId }).catch(() => {});
+      // Hermes 1.x fences interrupt on execution_generation (else `stale_generation`).
+      const sid = this.sessionId;
+      this.client.rpc('session.resume', { session_id: sid, lazy: true, omit_messages: true })
+        .then((snap: any) => (snap?.running && Number.isSafeInteger(snap?.execution_generation)
+          ? this.client.rpc('session.interrupt', { session_id: sid, execution_generation: snap.execution_generation })
+          : null))
+        .catch(() => {});
     }
     if (this.running) this.setPhase('listening');
   }

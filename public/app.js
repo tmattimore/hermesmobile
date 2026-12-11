@@ -2086,7 +2086,8 @@ async function steerQueued(id) {
   renderQueue();
   const gen = state.sessionGen;
   try {
-    const res = await rpc('session.redirect', { session_id: sid, text: item.text });
+    const fence = await controlFence(sid);
+    const res = await rpc('session.redirect', { session_id: sid, text: item.text, execution_generation: fence.generation });
     if (res?.status !== 'redirected' && res?.status !== 'queued') throw new Error(res?.status || 'rejected');
     takeQueued(id);
     if (gen !== state.sessionGen) {
@@ -2457,14 +2458,40 @@ function handleServerRequest(msg, ws) {
   } catch {}
 }
 
+// Hermes 1.x fences busy-time controls (session.interrupt / steer / redirect) on the session's
+// execution_generation: a missing or old one is refused `stale_generation`. Read it fresh from a
+// lazy resume (same CAS read the TUI does) right before each control.
+async function controlFence(sid) {
+  const snap = await rpc('session.resume', { session_id: sid, lazy: true, omit_messages: true });
+  if (!Number.isSafeInteger(snap?.execution_generation)) throw new Error('session generation unavailable');
+  return { generation: snap.execution_generation, running: !!snap.running, supportsHold: 'queue_held' in (snap || {}) };
+}
+const isStaleGeneration = (e) => /stale_generation/.test(`${e?.message || ''} ${JSON.stringify(e?.data || {})}`);
+
 async function interruptTurn() {
   const sid = state.streamSessionId || state.activeSessionId;
   if (!sid) return;
   state.stopRequested = true; // keep queued items, but don't auto-run them after a Stop
   renderQueue();
   try {
-    await rpc('session.interrupt', { session_id: sid });
-    showToast('Interrupted');
+    let res;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fence = await controlFence(sid);
+      if (!fence.running) { res = { execution_state: 'idle' }; break; }
+      try {
+        // hold_queue: a person's Stop — host-queued prompts wait for the next send instead of auto-running.
+        res = await rpc('session.interrupt', {
+          session_id: sid,
+          execution_generation: fence.generation,
+          ...(fence.supportsHold ? { hold_queue: true } : {}),
+        });
+        break;
+      } catch (e) {
+        // The turn moved on between read and stop (next queued turn started): re-read once and stop that one.
+        if (!isStaleGeneration(e) || attempt === 1) throw e;
+      }
+    }
+    showToast(res?.execution_state && res.execution_state !== 'running' ? 'Stopped' : 'Interrupted');
     // Defensive fallback: if the gateway doesn't emit message.complete/error within 4s, unlock streaming UI.
     const snapSid = sid;
     const snapEl = state.streamMsgEl;
