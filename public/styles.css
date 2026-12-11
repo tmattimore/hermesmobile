@@ -72,20 +72,20 @@ html, body {
   background: var(--bg);
 }
 
-/* Home mode: composer sits at the top above project pills & project sessions,
-   except when the keyboard is open — then move it back above the keyboard. */
+/* Home mode: approval banner sits cleanly above composer, which sits above project pills & project sessions,
+   except when the keyboard is open — then move composer back above the keyboard. */
 .app.home-mode .topbar { order: 1; }
+.app.home-mode .action-banner { order: 2; }
 .app.home-mode .composer-wrap {
-  order: 2;
+  order: 3;
   border-top: none;
   border-bottom: 1px solid var(--border);
   padding: 14px 14px 14px;
 }
 .app.home-mode .chat-scroll {
-  order: 3;
+  order: 4;
   padding: 14px 14px calc(env(safe-area-inset-bottom) + 24px);
 }
-.app.home-mode .action-banner { order: 4; }
 .app.home-mode.kb-open .composer-wrap {
   order: 5;
   border-top: 1px solid var(--border);
@@ -514,10 +514,30 @@ a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: 
   padding: 8px 12px;
   margin-bottom: 8px;
   border-radius: 12px;
+  border: 1px solid transparent;
   background: var(--accent-soft);
   color: var(--accent);
   font-size: 13.5px;
   font-weight: 600;
+}
+.recording-bar.transcribing {
+  border-color: var(--accent);
+}
+.rec-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong, rgba(255, 255, 255, 0.2));
+  border-top-color: var(--accent);
+  animation: rec-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes rec-spin {
+  to { transform: rotate(360deg); }
+}
+.mic-btn.transcribing {
+  opacity: 0.55;
+  cursor: progress;
 }
 .rec-dot {
   width: 9px;
