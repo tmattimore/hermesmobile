@@ -264,9 +264,9 @@
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
       </button>
       <h2>Inbox</h2>
-      <div class="inbox-tabs" role="tablist">
-        <button id="inbox-tab-inbox" class="inbox-tab active" role="tab">Inbox</button>
-        <button id="inbox-tab-done" class="inbox-tab" role="tab">Done</button>
+      <div class="inbox-tabs" role="tablist" aria-label="Inbox filter">
+        <button id="inbox-tab-inbox" class="inbox-tab active" role="tab" aria-selected="true">Inbox</button>
+        <button id="inbox-tab-done" class="inbox-tab" role="tab" aria-selected="false">Done</button>
       </div>
     </header>
     <div id="inbox-status" class="inbox-status"></div>
@@ -294,7 +294,7 @@
         <button id="btn-inbox-detail-done" class="inbox-foot-btn primary">✓ Done</button>
       </div>
       <div class="composer inbox-reply">
-        <textarea id="inbox-reply-input" rows="1" placeholder="Reply to Hermes about this…" autocomplete="off" autocorrect="on" autocapitalize="sentences"></textarea>
+        <textarea id="inbox-reply-input" rows="1" placeholder="Reply to Hermes about this…" aria-label="Reply to Hermes about this message" autocomplete="off" autocorrect="on" autocapitalize="sentences"></textarea>
         <button id="btn-inbox-reply-send" class="send-btn" aria-label="Send reply" disabled>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
         </button>

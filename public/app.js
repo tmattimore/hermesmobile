@@ -1989,6 +1989,9 @@ async function regenerateFrom(assistantEl) {
   while (userEl && !userEl.classList.contains('user')) userEl = userEl.previousElementSibling;
   if (!userEl) { showToast('Nothing to regenerate'); return; }
   const text = userEl.dataset.rawText || userEl.querySelector('.msg-bubble')?.textContent || '';
+  const display = userEl.dataset.rawText && userEl.querySelector('.msg-bubble')?.textContent !== userEl.dataset.rawText
+    ? userEl.querySelector('.msg-bubble')?.textContent
+    : undefined;
   const attachments = Array.isArray(userEl._attachments) ? [...userEl._attachments] : [];
   const rowId = Number(userEl.dataset.rowId);
   if ((!text.trim() && attachments.length === 0) || !Number.isInteger(rowId)) {
@@ -2006,7 +2009,7 @@ async function regenerateFrom(assistantEl) {
     truncate_before_row_id: rowId,
     confirm_truncate: true,
     ...(isFirstTurn ? { confirm_empty_truncate: true } : {}),
-  });
+  }, display ? { display } : {});
   if (!ok) {
     // Host refused the rewind (history unchanged) — restore the old turn cleanly with no leftover error bubble.
     const box = $('messages');
@@ -2884,11 +2887,13 @@ function closeOverlays() {
   $('feedback-sheet').classList.add('hidden');
   $('inbox-sheet').classList.add('hidden');
   $('inbox-detail').classList.add('hidden');
+  $('inbox-reply-input').blur();
   inbox.detailId = null;
+  inbox.detailItem = null;
 }
 
 // ── Inbox: Signal deliveries with live daily-note checkboxes ──────────
-const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null, reqSeq: 0, detailId: null };
+const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null, reqSeq: 0, detailId: null, detailItem: null };
 
 function inboxTimeLabel(ts) {
   const d = new Date(ts);
@@ -2922,6 +2927,13 @@ async function loadInbox(view = inbox.view, { fromPoll = false } = {}) {
     if (d.items?.[0]?.vault) setObsidianVault(d.items[0].vault);
     inbox.items = d.items || [];
     updateInboxBadge(d.unread || 0);
+    if (inbox.detailId) {
+      const fresh = inbox.items.find((x) => x.id === inbox.detailId);
+      if (fresh) {
+        inbox.detailItem = fresh;
+        syncInboxDoneButton(fresh);
+      }
+    }
     // The list is its own page; the open message (if any) lives on a separate page, so re-rendering is safe.
     if (!$('inbox-sheet').classList.contains('hidden')) renderInbox();
   } catch (e) {
@@ -3007,6 +3019,8 @@ function inboxBodyEl(item) {
         const d = await r.json();
         if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
         task.checked = want;
+        const listTask = inbox.items.find((x) => x.id === item.id)?.tasks?.find((t) => t.line === task.line);
+        if (listTask) listTask.checked = want;
         if (navigator.vibrate) navigator.vibrate(8);
         if (d.source === 'vault') showToast(`${want ? '✓ Checked' : 'Unchecked'} in ${d.file.replace('daily-notes/', '').replace('.md', '')}`, 1400);
         updateInboxCardProgress(item);
@@ -3042,6 +3056,8 @@ function renderInbox() {
   list.innerHTML = '';
   $('inbox-tab-inbox').classList.toggle('active', inbox.view === 'inbox');
   $('inbox-tab-done').classList.toggle('active', inbox.view === 'done');
+  $('inbox-tab-inbox').setAttribute('aria-selected', String(inbox.view === 'inbox'));
+  $('inbox-tab-done').setAttribute('aria-selected', String(inbox.view === 'done'));
   const items = inbox.items;
   $('inbox-status').textContent = inbox.view === 'inbox'
     ? (items.length ? `${inbox.unread} new · ${items.length} in inbox · tap to open, swipe or ✓ to mark done` : '')
@@ -3078,7 +3094,7 @@ function renderInbox() {
       </div>
       <div class="inbox-preview">${escapeHtml(preview)}</div>`;
     card.addEventListener('click', (e) => {
-      if (e.target.closest('.inbox-archive')) return;
+      if (e.target.closest('.inbox-archive') || card.dataset.swiped === '1') return;
       openInboxDetail(item);
     });
     card.querySelector('.inbox-archive').addEventListener('click', (e) => {
@@ -3134,6 +3150,10 @@ function attachSwipeToArchive(card, onArchive) {
     active = false;
     card.style.transform = '';
     card.classList.remove('swipe-ready');
+    if (Math.abs(dx) > 12) {
+      card.dataset.swiped = '1';
+      setTimeout(() => { delete card.dataset.swiped; }, 350);
+    }
     if (Math.abs(dx) > 90) onArchive();
   };
   card.addEventListener('touchend', end);
@@ -3204,7 +3224,7 @@ async function toggleInboxDetailDone() {
     // It now belongs to the other tab: drop it from this list and return to it.
     inbox.items = inbox.items.filter((x) => x.id !== item.id);
     showToast(toDone ? 'Done' : 'Moved to inbox', 1200);
-    closeInboxDetail();
+    if (inbox.detailId === item.id) closeInboxDetail();
   } catch (e) {
     showToast('Couldn’t update: ' + e.message, 2500);
   } finally {
@@ -3225,7 +3245,8 @@ async function sendInboxReply() {
   const item = inbox.detailItem;
   const ta = $('inbox-reply-input');
   const reply = ta.value.trim();
-  if (!item || !reply) return;
+  if (!item || !reply || $('btn-inbox-reply-send').disabled) return;
+  $('btn-inbox-reply-send').disabled = true;
   const when = new Date(item.ts).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   const [jobId, stamp] = item.id.split('/');
   const prompt = [
@@ -3245,10 +3266,14 @@ async function sendInboxReply() {
   const ok = await sendPrompt(prompt, [], null, { display: `↩ ${item.job_name} · ${when}\n${reply}` });
   if (!ok) {
     showToast('Couldn’t send — your reply is back in the box', 3000);
-    openInbox();
-    openInboxDetail(item);
-    ta.value = reply;
-    autoResizeInboxReply();
+    // closeOverlays() above cleared the detail page; reopen it with the draft restored,
+    // unless the user has already moved on to another message.
+    if (inbox.detailId == null) {
+      openInbox();
+      openInboxDetail(item);
+      ta.value = reply;
+      autoResizeInboxReply();
+    }
   }
 }
 
@@ -3528,7 +3553,8 @@ function initUI() {
       const shrunkVsBase = baseHeight - vv.height > 120;
       const kbOpen = shrunkVsInner || (shrunkVsBase && isTextInputFocused());
       $('app').classList.toggle('kb-open', kbOpen);
-      if (kbOpen && !wasKbOpen) {
+      $('inbox-detail')?.classList.toggle('kb-open', kbOpen);
+      if (kbOpen && !wasKbOpen && $('inbox-detail')?.classList.contains('hidden')) {
         // Keep latest messages visible above the composer when the keyboard slides up.
         requestAnimationFrame(() => scrollChatToBottom(true));
       }
