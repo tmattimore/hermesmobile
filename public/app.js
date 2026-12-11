@@ -1537,27 +1537,42 @@ async function switchModel(providerSlug, modelName) {
   };
 
   if (state.activeSessionId && state.sessionHasTurns) {
-    try {
-      const res = await rpc('config.set', {
-        session_id: state.activeSessionId,
-        key: 'model',
-        value: `${modelName} --provider ${providerSlug} --session`,
+    // Hermes 1.x: a model pick is a revision-fenced `session.mutate` (operation 'model'), never
+    // `config.set` (refused with use_session_mutation_model). CAS tuple comes from a fresh resume;
+    // mid-turn the owner defers the pick to the next turn (status 'deferred').
+    const sid = state.activeSessionId;
+    const mutateModel = async (confirm) => {
+      const snap = await rpc('session.resume', { session_id: sid, lazy: true, omit_messages: true });
+      if (!Number.isSafeInteger(snap?.revision) || !Number.isSafeInteger(snap?.execution_generation)) {
+        throw new Error('session revision unavailable');
+      }
+      return rpc('session.mutate', {
+        session_id: sid,
+        request_id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        expected_revision: snap.revision,
+        expected_generation: snap.execution_generation,
+        operation: 'model',
+        payload: { model: modelName, provider: providerSlug, ...(confirm ? { confirm } : {}) },
       });
-      if (res?.confirm_required) {
-        const msg = res.warning || res.message || `Switch to ${modelName}? This model may have higher cost.`;
+    };
+    try {
+      let res = await mutateModel();
+      if (res?.status === 'confirmation_required' && typeof res.confirm === 'string') {
+        const msg = res.confirm_message || `Switch to ${modelName}? This model may have higher cost.`;
         if (!window.confirm(msg)) {
           showToast('Model switch cancelled');
           return;
         }
-        await rpc('config.set', {
-          session_id: state.activeSessionId,
-          key: 'model',
-          value: `${modelName} --provider ${providerSlug} --session`,
-          confirm_expensive_model: true,
-        });
+        res = await mutateModel(res.confirm);
+        if (res?.status === 'confirmation_required') throw new Error('session changed — try again');
       }
+      if (state.activeSessionId !== sid) return;
       applyModel();
-      showToast(`Switched to ${modelName} (${providerDisplayName(providerSlug)})`);
+      if (res?.status === 'deferred') {
+        showToast(`${modelName} will take over after this turn`);
+      } else {
+        showToast(res?.note || `Switched to ${modelName} (${providerDisplayName(providerSlug)})`);
+      }
     } catch (e) {
       showToast(`Model switch failed: ${e.message}`, 3500);
     }
