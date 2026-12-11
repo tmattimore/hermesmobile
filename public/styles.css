@@ -915,17 +915,36 @@ a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: 
   color: #fff; font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
 }
 
-/* ── Inbox sheet ── */
-.inbox-sheet { max-height: 94dvh; height: 94dvh; }
-.inbox-tabs { display: inline-flex; background: var(--bg-subtle); border-radius: 9px; padding: 2px; margin-right: 4px; }
+/* ── Inbox: full-screen pages (list → message) ── */
+.inbox-page {
+  position: fixed; left: 0; right: 0;
+  top: var(--vv-top, 0px); height: var(--app-h, 100dvh);
+  max-width: 780px; margin: 0 auto;
+  background: var(--bg); z-index: 62;
+  display: flex; flex-direction: column; overflow: hidden;
+  animation: inbox-in 0.18s ease-out;
+}
+.inbox-page.hidden { display: none; }
+.inbox-detail { z-index: 64; animation-name: inbox-push; }
+@keyframes inbox-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+@keyframes inbox-push { from { transform: translateX(28px); opacity: 0.4; } to { transform: none; opacity: 1; } }
+.inbox-page-head {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+  padding: calc(env(safe-area-inset-top) + 8px) 12px 10px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.inbox-page-head h2 { margin: 0; font-size: 18px; font-weight: 700; flex: 1; min-width: 0; }
+.inbox-back { width: 38px; height: 38px; flex-shrink: 0; }
+.inbox-tabs { display: inline-flex; background: var(--bg-subtle); border-radius: 9px; padding: 2px; flex-shrink: 0; }
 .inbox-tab {
   border: none; background: transparent; color: var(--text-muted);
   font: 600 13px var(--font-sans); padding: 5px 11px; border-radius: 7px; cursor: pointer;
 }
 .inbox-tab.active { background: var(--bg); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
-.inbox-status { padding: 0 18px 8px; font-size: 12px; color: var(--text-soft); }
+.inbox-status { padding: 8px 18px 2px; font-size: 12px; color: var(--text-soft); flex-shrink: 0; }
+.inbox-status:empty { display: none; }
 .inbox-list {
-  flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
   padding: 0 12px calc(24px + env(safe-area-inset-bottom));
 }
 .inbox-day {
@@ -936,15 +955,16 @@ a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: 
 .inbox-card {
   background: var(--bg-elev, var(--bg));
   border: 1px solid var(--border); border-radius: 14px;
-  padding: 10px 12px; margin-bottom: 8px;
+  padding: 10px 12px; margin-bottom: 8px; cursor: pointer;
   transition: transform 0.18s ease, opacity 0.18s ease, background 0.15s;
   touch-action: pan-y;
 }
+.inbox-card:active { background: var(--bg-subtle); }
 .inbox-card.unread { border-color: var(--border-strong); }
 .inbox-card.unread .inbox-card-title { font-weight: 700; }
 .inbox-card.swipe-ready { background: color-mix(in srgb, var(--ok) 14%, var(--bg)); }
 .inbox-card.leaving { opacity: 0; transform: translateX(40px); }
-.inbox-card-head { display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 28px; }
+.inbox-card-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
 .inbox-card-title {
   flex: 1; min-width: 0; font-size: 15px; font-weight: 600; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -952,7 +972,7 @@ a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: 
 .inbox-time { font-size: 12px; color: var(--text-soft); white-space: nowrap; }
 .inbox-progress {
   font-size: 11px; font-weight: 700; color: var(--text-muted);
-  background: var(--bg-subtle); border-radius: 8px; padding: 1px 6px;
+  background: var(--bg-subtle); border-radius: 8px; padding: 1px 6px; flex-shrink: 0;
 }
 .inbox-progress:empty { display: none; }
 .inbox-progress.complete { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
@@ -963,10 +983,36 @@ a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: 
 .inbox-archive:active { background: var(--ok); color: #fff; border-color: var(--ok); }
 .inbox-preview {
   margin-top: 3px; font-size: 13px; line-height: 1.4; color: var(--text-muted);
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.inbox-card.open .inbox-preview { display: none; }
-.inbox-body { margin-top: 8px; font-size: 14.5px; line-height: 1.5; color: var(--text); }
+/* Message view: header + scrolling body + pinned footer (Done / Inbox / reply always visible) */
+.inbox-detail-titles { flex: 1; min-width: 0; }
+.inbox-detail-titles h2 { font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inbox-detail-time { font-size: 12px; color: var(--text-soft); margin-top: 1px; }
+.inbox-detail-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  padding: 4px 16px 20px;
+}
+.inbox-detail-foot {
+  flex-shrink: 0; background: var(--bg); border-top: 1px solid var(--border);
+  padding: 8px 12px calc(env(safe-area-inset-bottom) + 10px);
+}
+.app.kb-open ~ .inbox-detail .inbox-detail-foot,
+.inbox-detail.kb-open .inbox-detail-foot { padding-bottom: 8px; }
+.inbox-detail-actions { display: flex; gap: 8px; margin-bottom: 8px; }
+.inbox-foot-btn {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 38px; border-radius: 11px; border: 1px solid var(--border);
+  background: var(--bg-subtle); color: var(--text); font: 600 14px var(--font-sans); cursor: pointer;
+}
+.inbox-foot-btn.primary { background: var(--ok); border-color: var(--ok); color: #fff; }
+.inbox-foot-btn.primary.undo { background: var(--bg-subtle); border-color: var(--border); color: var(--text); }
+.inbox-foot-btn:disabled { opacity: 0.55; }
+.inbox-reply textarea {
+  flex: 1; min-width: 0; resize: none; border: none; outline: none; background: transparent;
+  color: var(--text); font: 16px/1.35 var(--font-sans); padding: 7px 6px; max-height: 120px;
+}
+.inbox-body { margin-top: 8px; font-size: 15px; line-height: 1.55; color: var(--text); }
 .inbox-body p { margin: 6px 0; }
 .inbox-task {
   display: flex; align-items: flex-start; gap: 10px;

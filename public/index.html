@@ -257,21 +257,49 @@
     </div>
   </section>
 
-  <!-- Inbox: Signal deliveries, review + check off -->
-  <section id="inbox-sheet" class="sheet inbox-sheet hidden" aria-label="Inbox">
-    <div class="sheet-handle"></div>
-    <div class="sheet-header">
+  <!-- Inbox: full-screen list of Signal deliveries → full-screen message view -->
+  <section id="inbox-sheet" class="inbox-page hidden" aria-label="Inbox">
+    <header class="inbox-page-head">
+      <button class="icon-btn inbox-back" id="btn-inbox-close" aria-label="Close inbox">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
       <h2>Inbox</h2>
-      <div class="sheet-header-right">
-        <div class="inbox-tabs" role="tablist">
-          <button id="inbox-tab-inbox" class="inbox-tab active" role="tab">Inbox</button>
-          <button id="inbox-tab-done" class="inbox-tab" role="tab">Done</button>
-        </div>
-        <button class="icon-btn sheet-close" data-close="inbox-sheet">✕</button>
+      <div class="inbox-tabs" role="tablist">
+        <button id="inbox-tab-inbox" class="inbox-tab active" role="tab">Inbox</button>
+        <button id="inbox-tab-done" class="inbox-tab" role="tab">Done</button>
       </div>
-    </div>
+    </header>
     <div id="inbox-status" class="inbox-status"></div>
     <div id="inbox-list" class="inbox-list"></div>
+  </section>
+
+  <section id="inbox-detail" class="inbox-page inbox-detail hidden" aria-label="Message">
+    <header class="inbox-page-head">
+      <button class="icon-btn inbox-back" id="btn-inbox-detail-back" aria-label="Back to inbox">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <div class="inbox-detail-titles">
+        <h2 id="inbox-detail-title"></h2>
+        <div id="inbox-detail-time" class="inbox-detail-time"></div>
+      </div>
+      <span id="inbox-detail-progress" class="inbox-progress"></span>
+    </header>
+    <div id="inbox-detail-scroll" class="inbox-detail-scroll"></div>
+    <footer class="inbox-detail-foot">
+      <div class="inbox-detail-actions">
+        <button id="btn-inbox-detail-out" class="inbox-foot-btn" aria-label="Back to inbox">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          Inbox
+        </button>
+        <button id="btn-inbox-detail-done" class="inbox-foot-btn primary">✓ Done</button>
+      </div>
+      <div class="composer inbox-reply">
+        <textarea id="inbox-reply-input" rows="1" placeholder="Reply to Hermes about this…" autocomplete="off" autocorrect="on" autocapitalize="sentences"></textarea>
+        <button id="btn-inbox-reply-send" class="send-btn" aria-label="Send reply" disabled>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
+      </div>
+    </footer>
   </section>
 
   <div id="toast" class="toast hidden"></div>

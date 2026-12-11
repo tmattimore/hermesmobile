@@ -1853,7 +1853,7 @@ function appendMessage(role, text, meta = {}) {
   return wrap;
 }
 
-async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
+async function sendPrompt(rawText, presetAttachments, submitExtra = null, opts = {}) {
   const fromComposer = rawText == null;
   const text = (rawText ?? $('prompt-input').value).trim();
   const attachments = presetAttachments ? [...presetAttachments] : [...state.pendingAttachments];
@@ -1882,7 +1882,9 @@ async function sendPrompt(rawText, presetAttachments, submitExtra = null) {
   state.steeredThisTurn = false;
   updateSendButtons();
 
-  const userMsgEl = appendMessage('user', text, { attachments });
+  const userMsgEl = appendMessage('user', opts.display || text, { attachments });
+  // Keep the full prompt for Regenerate when the bubble shows a shorter display text.
+  if (opts.display && userMsgEl) userMsgEl.dataset.rawText = text;
   state.streaming = true;
   state.streamBuffer = '';
   state.streamTools.clear();
@@ -2881,10 +2883,12 @@ function closeOverlays() {
   $('mcp-sheet').classList.add('hidden');
   $('feedback-sheet').classList.add('hidden');
   $('inbox-sheet').classList.add('hidden');
+  $('inbox-detail').classList.add('hidden');
+  inbox.detailId = null;
 }
 
 // ── Inbox: Signal deliveries with live daily-note checkboxes ──────────
-const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null, reqSeq: 0, openIds: new Set() };
+const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null, reqSeq: 0, detailId: null };
 
 function inboxTimeLabel(ts) {
   const d = new Date(ts);
@@ -2918,11 +2922,8 @@ async function loadInbox(view = inbox.view, { fromPoll = false } = {}) {
     if (d.items?.[0]?.vault) setObsidianVault(d.items[0].vault);
     inbox.items = d.items || [];
     updateInboxBadge(d.unread || 0);
-    if (!$('inbox-sheet').classList.contains('hidden')) {
-      // On background polls, don't wipe the DOM if the user currently has a card open reading/checking off items.
-      const hasOpenCard = Boolean($('inbox-list')?.querySelector('.inbox-card.open'));
-      if (!fromPoll || !hasOpenCard) renderInbox();
-    }
+    // The list is its own page; the open message (if any) lives on a separate page, so re-rendering is safe.
+    if (!$('inbox-sheet').classList.contains('hidden')) renderInbox();
   } catch (e) {
     if (seq === inbox.reqSeq && !$('inbox-sheet').classList.contains('hidden')) {
       $('inbox-status').textContent = 'Couldn’t load inbox: ' + e.message;
@@ -3025,13 +3026,14 @@ function inboxBodyEl(item) {
 }
 
 function updateInboxCardProgress(item) {
-  const card = document.querySelector(`.inbox-card[data-id="${CSS.escape(item.id)}"]`);
-  const el = card?.querySelector('.inbox-progress');
-  if (!el) return;
   const total = item.tasks.length;
   const done = item.tasks.filter((t) => t.checked).length;
-  el.textContent = total ? `${done}/${total}` : '';
-  el.classList.toggle('complete', total > 0 && done === total);
+  const card = document.querySelector(`.inbox-card[data-id="${CSS.escape(item.id)}"]`);
+  for (const el of [card?.querySelector('.inbox-progress'), inbox.detailId === item.id ? $('inbox-detail-progress') : null]) {
+    if (!el) continue;
+    el.textContent = total ? `${done}/${total}` : '';
+    el.classList.toggle('complete', total > 0 && done === total);
+  }
 }
 
 function renderInbox() {
@@ -3042,7 +3044,7 @@ function renderInbox() {
   $('inbox-tab-done').classList.toggle('active', inbox.view === 'done');
   const items = inbox.items;
   $('inbox-status').textContent = inbox.view === 'inbox'
-    ? (items.length ? `${inbox.unread} new · ${items.length} in inbox · tap a card to expand, swipe or ✓ to archive` : '')
+    ? (items.length ? `${inbox.unread} new · ${items.length} in inbox · tap to open, swipe or ✓ to mark done` : '')
     : (items.length ? `${items.length} done` : '');
   if (!items.length) {
     list.innerHTML = `<div class="inbox-empty">${inbox.view === 'inbox' ? 'Inbox zero. 🎉' : 'Nothing archived yet.'}</div>`;
@@ -3060,13 +3062,12 @@ function renderInbox() {
       list.appendChild(h);
     }
     const unread = !item.read && !item.done;
-    const isOpen = inbox.openIds.has(item.id);
     const card = document.createElement('article');
-    card.className = 'inbox-card' + (unread ? ' unread' : '') + (isOpen ? ' open' : '');
+    card.className = 'inbox-card' + (unread ? ' unread' : '');
     card.dataset.id = item.id;
     const total = item.tasks.length;
     const done = item.tasks.filter((t) => t.checked).length;
-    const preview = item.body.replace(/[#*_`>|\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    const preview = item.body.replace(/<!--[\s\S]*?-->/g, '').replace(/[#*_`>|\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140);
     card.innerHTML = `
       <div class="inbox-card-head">
         ${unread ? '<span class="sess-dot unread"></span>' : ''}
@@ -3076,29 +3077,10 @@ function renderInbox() {
         <button class="inbox-archive" aria-label="${item.done ? 'Move to inbox' : 'Mark done'}" title="${item.done ? 'Move to inbox' : 'Mark done'}">${item.done ? '↩' : '✓'}</button>
       </div>
       <div class="inbox-preview">${escapeHtml(preview)}</div>`;
-    if (isOpen) card.appendChild(inboxBodyEl(item));
-    const expand = () => {
-      if (card.classList.contains('open')) {
-        card.classList.remove('open');
-        inbox.openIds.delete(item.id);
-        return;
-      }
-      card.classList.add('open');
-      inbox.openIds.add(item.id);
-      if (!card.querySelector('.inbox-body')) card.appendChild(inboxBodyEl(item));
-      if (unread && !item.read) {
-        item.read = true;
-        card.classList.remove('unread');
-        card.querySelector('.sess-dot')?.remove();
-        updateInboxBadge(Math.max(0, inbox.unread - 1));
-        inboxMark([item.id], { read: true }).catch(() => {});
-      }
-    };
-    card.querySelector('.inbox-card-head').addEventListener('click', (e) => {
+    card.addEventListener('click', (e) => {
       if (e.target.closest('.inbox-archive')) return;
-      expand();
+      openInboxDetail(item);
     });
-    card.querySelector('.inbox-preview').addEventListener('click', expand);
     card.querySelector('.inbox-archive').addEventListener('click', (e) => {
       e.stopPropagation();
       archiveInboxItem(item, card);
@@ -3114,7 +3096,6 @@ async function archiveInboxItem(item, card) {
   card.classList.add('leaving');
   try {
     await inboxMark([item.id], { done: toDone, read: true });
-    inbox.openIds.delete(item.id);
     setTimeout(() => {
       inbox.items = inbox.items.filter((x) => x.id !== item.id);
       if (!item.read && toDone) updateInboxBadge(Math.max(0, inbox.unread - 1));
@@ -3161,11 +3142,114 @@ function attachSwipeToArchive(card, onArchive) {
 
 function openInbox() {
   closeOverlays();
-  openSheet('inbox-sheet');
+  $('inbox-sheet').classList.remove('hidden');
   $('inbox-status').textContent = 'Loading…';
   if (!inbox.items.length) $('inbox-list').innerHTML = '';
   else renderInbox();
   loadInbox();
+}
+
+// Full-screen message view: body scrolls; header + footer (Inbox / Done / reply) stay pinned.
+function openInboxDetail(item) {
+  inbox.detailId = item.id;
+  inbox.detailItem = item;
+  $('inbox-detail-title').textContent = item.job_name;
+  $('inbox-detail-time').textContent = new Date(item.ts).toLocaleString([], {
+    weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  });
+  const scroll = $('inbox-detail-scroll');
+  scroll.innerHTML = '';
+  scroll.appendChild(inboxBodyEl(item));
+  scroll.scrollTop = 0;
+  updateInboxCardProgress(item);
+  syncInboxDoneButton(item);
+  $('inbox-reply-input').value = '';
+  autoResizeInboxReply();
+  $('inbox-detail').classList.remove('hidden');
+  if (!item.read && !item.done) {
+    item.read = true;
+    const card = document.querySelector(`.inbox-card[data-id="${CSS.escape(item.id)}"]`);
+    card?.classList.remove('unread');
+    card?.querySelector('.sess-dot')?.remove();
+    updateInboxBadge(Math.max(0, inbox.unread - 1));
+    inboxMark([item.id], { read: true }).catch(() => {});
+  }
+}
+
+function closeInboxDetail() {
+  $('inbox-reply-input').blur();
+  $('inbox-detail').classList.add('hidden');
+  inbox.detailId = null;
+  inbox.detailItem = null;
+  if (!$('inbox-sheet').classList.contains('hidden')) renderInbox();
+}
+
+function syncInboxDoneButton(item) {
+  const b = $('btn-inbox-detail-done');
+  b.textContent = item.done ? '↩ Move to inbox' : '✓ Done';
+  b.classList.toggle('undo', !!item.done);
+}
+
+async function toggleInboxDetailDone() {
+  const item = inbox.detailItem;
+  if (!item) return;
+  const b = $('btn-inbox-detail-done');
+  const toDone = !item.done;
+  b.disabled = true;
+  try {
+    await inboxMark([item.id], { done: toDone, read: true });
+    item.done = toDone;
+    item.read = true;
+    if (navigator.vibrate) navigator.vibrate(8);
+    // It now belongs to the other tab: drop it from this list and return to it.
+    inbox.items = inbox.items.filter((x) => x.id !== item.id);
+    showToast(toDone ? 'Done' : 'Moved to inbox', 1200);
+    closeInboxDetail();
+  } catch (e) {
+    showToast('Couldn’t update: ' + e.message, 2500);
+  } finally {
+    b.disabled = false;
+  }
+}
+
+function autoResizeInboxReply() {
+  const ta = $('inbox-reply-input');
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
+  $('btn-inbox-reply-send').disabled = !ta.value.trim();
+}
+
+// Reply = a new Hermes chat seeded with this message as context. The bubble shows just your reply;
+// the agent gets the full message plus where it came from (cron job + saved run output).
+async function sendInboxReply() {
+  const item = inbox.detailItem;
+  const ta = $('inbox-reply-input');
+  const reply = ta.value.trim();
+  if (!item || !reply) return;
+  const when = new Date(item.ts).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const [jobId, stamp] = item.id.split('/');
+  const prompt = [
+    `I'm replying to a message you sent me from the "${item.job_name}" cron job (${when}).`,
+    `Source: cron job ${jobId}, saved run output ~/.hermes/cron/output/${jobId}/${stamp}.md (it includes that run's full prompt and any data it used).`,
+    '',
+    '--- message ---',
+    item.body.trim(),
+    '--- end message ---',
+    '',
+    reply,
+  ].join('\n');
+  ta.value = '';
+  autoResizeInboxReply();
+  closeOverlays();
+  startNewChat();
+  const ok = await sendPrompt(prompt, [], null, { display: `↩ ${item.job_name} · ${when}\n${reply}` });
+  if (!ok) {
+    showToast('Couldn’t send — your reply is back in the box', 3000);
+    openInbox();
+    openInboxDetail(item);
+    ta.value = reply;
+    autoResizeInboxReply();
+  }
 }
 
 function setInboxView(view) {
@@ -3334,6 +3418,25 @@ function initUI() {
   fetch('/api/mobile/vault').then((r) => (r.ok ? r.json() : null)).then((d) => setObsidianVault(d?.name)).catch(() => {});
   $('inbox-tab-inbox').onclick = () => setInboxView('inbox');
   $('inbox-tab-done').onclick = () => setInboxView('done');
+  $('btn-inbox-close').onclick = closeOverlays;
+  $('btn-inbox-detail-back').onclick = closeInboxDetail;
+  $('btn-inbox-detail-out').onclick = closeInboxDetail;
+  $('btn-inbox-detail-done').onclick = toggleInboxDetailDone;
+  $('btn-inbox-reply-send').onclick = sendInboxReply;
+  const inboxReply = $('inbox-reply-input');
+  inboxReply.addEventListener('input', autoResizeInboxReply);
+  inboxReply.addEventListener('keydown', (e) => {
+    // Desktop keyboards: Enter sends, Shift+Enter = newline. Touch keyboards keep Return as newline.
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !window.matchMedia('(pointer: coarse)').matches) {
+      e.preventDefault();
+      sendInboxReply();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('inbox-detail').classList.contains('hidden')) closeInboxDetail();
+    else if (!$('inbox-sheet').classList.contains('hidden')) closeOverlays();
+  });
   loadInbox('inbox');
   // Keep the badge fresh: poll every 2 min while visible, and on return to the app.
   inbox.pollTimer = setInterval(() => { if (document.visibilityState === 'visible') loadInbox(inbox.view, { fromPoll: true }); }, 120000);
