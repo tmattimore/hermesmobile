@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { listInbox, getItem, setDailyCheckbox, VAULT_NAME } from './inbox.mjs';
+import { handleGDriveRoute, PICKER_SECURITY_HEADERS } from './gdrive.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -578,6 +579,35 @@ const server = http.createServer((req, res) => {
       res.writeHead(400, { 'content-type': 'application/json', ...SECURITY_HEADERS });
       res.end(JSON.stringify({ error: e.message }));
     });
+    return;
+  }
+
+  if (urlPath === '/drive-picker' && req.method === 'GET') {
+    const filePath = path.join(PUBLIC_DIR, 'drive-picker.html');
+    fs.readFile(filePath, (err, buf) => {
+      if (err) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache, must-revalidate',
+        ...PICKER_SECURITY_HEADERS,
+      });
+      res.end(buf);
+    });
+    return;
+  }
+
+  if (urlPath.startsWith('/api/gdrive/')) {
+    handleGDriveRoute(req, res, urlPath, { readJsonBody, securityHeaders: SECURITY_HEADERS })
+      .catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json', ...SECURITY_HEADERS });
+          res.end(JSON.stringify({ error: err.message }));
+        }
+      });
     return;
   }
 

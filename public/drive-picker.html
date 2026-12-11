@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hermes · Google Drive Picker</title>
+<style>
+  :root {
+    --bg: #151412; --card: #21201d; --border: rgba(255,250,240,.11);
+    --text: #f2efe9; --muted: #a69f95; --accent: #da7756; --ok: #46b376; --err: #e06060;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    padding: 20px 16px 48px;
+  }
+  .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  a.back { color: var(--muted); text-decoration: none; font-size: 14px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(255,255,255,.08); color: var(--muted);
+  }
+  .pill.ok { background: rgba(70,179,118,.18); color: var(--ok); }
+  .pill.err { background: rgba(224,96,96,.18); color: var(--err); }
+  button, a.btn {
+    appearance: none; border: 1px solid var(--border); background: rgba(255,255,255,.07);
+    color: var(--text); padding: 10px 15px; border-radius: 10px; font-size: 14px;
+    font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+  }
+  button.primary, a.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .banner { padding: 10px 12px; border-radius: 10px; font-size: 13px; display: none; }
+  .banner.ok { display: block; background: rgba(70,179,118,.16); color: var(--ok); }
+  .banner.err { display: block; background: rgba(224,96,96,.16); color: var(--err); }
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,.04);
+    border: 1px solid var(--border);
+  }
+  .item-main { min-width: 0; }
+  .item-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-meta { font-size: 12px; color: var(--muted); }
+  .item-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .item-actions button, .item-actions a { padding: 5px 9px; font-size: 12px; }
+  details { font-size: 13px; color: var(--muted); }
+  details summary { cursor: pointer; }
+  input[type=text] {
+    width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
+    background: #151412; color: var(--text); font-size: 14px; margin-top: 8px;
+  }
+</style>
+<script src="https://apis.google.com/js/api.js" async defer></script>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>Google Drive Picker</h1>
+    <a class="back" href="/">← Hermes Mobile</a>
+  </div>
+
+  <div id="msg" class="banner"></div>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <div style="font-weight:600">Connection (<code>drive.file</code>)</div>
+        <div class="muted">Self-hosted OAuth · works with Advanced Protection · zero third-party middlemen.</div>
+      </div>
+      <span id="statusPill" class="pill">Checking…</span>
+    </div>
+    <div class="row">
+      <a id="btnConnect" class="btn primary" href="/api/gdrive/auth">Connect Google Drive</a>
+      <button id="btnPick" class="primary" disabled>Pick Docs / Sheets / Files</button>
+    </div>
+    <details>
+      <summary>Optional: Picker API Key (only needed if Google asks for a Developer Key)</summary>
+      <div style="margin-top:8px">
+        If the Picker modal says <em>API developer key is invalid</em>, create an API key in Google Cloud Console → Credentials and paste it here:
+        <input id="devKeyInput" type="text" placeholder="AIzaSy…">
+        <div style="margin-top:8px"><button id="btnSaveKey">Save API Key</button></div>
+      </div>
+    </details>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div style="font-weight:600">Files granted to Hermes (<span id="fileCount">0</span>)</div>
+      <button id="btnRefresh">Refresh</button>
+    </div>
+    <div class="muted">Pick any existing Google Doc, Sheet, or file once — Hermes gets permanent native Docs/Sheets API access to it.</div>
+    <div id="fileList" class="list"></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let pickerApiLoaded = false;
+
+function showMsg(text, kind = 'ok') {
+  const el = $('msg');
+  el.textContent = text;
+  el.className = 'banner ' + kind;
+}
+
+function shortType(mime) {
+  if (!mime) return 'File';
+  if (mime.includes('document')) return 'Google Doc';
+  if (mime.includes('spreadsheet')) return 'Google Sheet';
+  if (mime.includes('presentation')) return 'Google Slides';
+  if (mime.includes('folder')) return 'Folder';
+  if (mime.includes('pdf')) return 'PDF';
+  return mime.split('/').pop();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function refreshStatus() {
+  const r = await fetch('/api/gdrive/status');
+  const d = await r.json();
+  const pill = $('statusPill');
+  if (d.connected) {
+    pill.textContent = 'Connected';
+    pill.className = 'pill ok';
+    $('btnConnect').textContent = 'Reconnect';
+    $('btnConnect').classList.remove('primary');
+    $('btnPick').disabled = false;
+  } else {
+    pill.textContent = d.configured ? 'Not connected' : 'Missing client_secret';
+    pill.className = 'pill';
+    $('btnConnect').textContent = 'Connect Google Drive';
+    $('btnConnect').classList.add('primary');
+    $('btnPick').disabled = true;
+  }
+  const files = d.picked || [];
+  $('fileCount').textContent = files.length;
+  const list = $('fileList');
+  if (!files.length) {
+    list.innerHTML = '<div class="muted">No files picked yet. Tap "Pick Docs / Sheets / Files" above.</div>';
+    return;
+  }
+  list.innerHTML = '';
+  for (const f of files) {
+    const row = document.createElement('div');
+    row.className = 'item';
+    row.innerHTML = `
+      <div class="item-main">
+        <div class="item-name">${escapeHtml(f.name)}</div>
+        <div class="item-meta">${escapeHtml(shortType(f.mimeType))} · <code>${escapeHtml(f.id)}</code></div>
+      </div>
+      <div class="item-actions">
+        <a class="btn" href="${escapeHtml(f.url)}" target="_blank" rel="noopener">Open</a>
+        <button data-remove="${escapeHtml(f.id)}">Remove</button>
+      </div>`;
+    row.querySelector('[data-remove]').onclick = async () => {
+      await fetch('/api/gdrive/picked', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: f.id }),
+      });
+      refreshStatus();
+    };
+    list.appendChild(row);
+  }
+}
+
+function ensurePickerApi() {
+  return new Promise((resolve, reject) => {
+    if (pickerApiLoaded && window.google?.picker) return resolve();
+    if (!window.gapi) return reject(new Error('Google Picker script not loaded yet — retry in 1s'));
+    window.gapi.load('picker', {
+      callback: () => { pickerApiLoaded = true; resolve(); },
+      onerror: () => reject(new Error('Failed to load Google Picker API')),
+    });
+  });
+}
+
+async function openPicker() {
+  try {
+    await ensurePickerApi();
+    const r = await fetch('/api/gdrive/token');
+    const tok = await r.json();
+    if (!r.ok || !tok.access_token) throw new Error(tok.error || 'Not authenticated');
+
+    const docsView = new google.picker.DocsView(google.picker.ViewId.DOCS)
+      .setIncludeFolders(true)
+      .setSelectFolderEnabled(true);
+    const sheetsView = new google.picker.DocsView(google.picker.ViewId.SPREADSHEETS);
+    const docOnlyView = new google.picker.DocsView(google.picker.ViewId.DOCUMENTS);
+
+    const builder = new google.picker.PickerBuilder()
+      .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+      .setAppId(tok.app_id)
+      .setOAuthToken(tok.access_token)
+      .addView(docsView)
+      .addView(sheetsView)
+      .addView(docOnlyView)
+      .setCallback(async (data) => {
+        if (data.action === google.picker.Action.PICKED && Array.isArray(data.docs)) {
+          const files = data.docs.map((d) => ({
+            id: d.id,
+            name: d.name,
+            mimeType: d.mimeType,
+            url: d.url,
+          }));
+          const save = await fetch('/api/gdrive/picked', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ files }),
+          });
+          if (save.ok) {
+            showMsg(`Granted Hermes access to ${files.length} file(s)!`, 'ok');
+            refreshStatus();
+          }
+        }
+      });
+
+    if (tok.developer_key) {
+      builder.setDeveloperKey(tok.developer_key);
+    }
+    builder.build().setVisible(true);
+  } catch (e) {
+    showMsg('Picker error: ' + e.message, 'err');
+  }
+}
+
+$('btnPick').onclick = openPicker;
+$('btnRefresh').onclick = refreshStatus;
+$('btnSaveKey').onclick = async () => {
+  const key = $('devKeyInput').value.trim();
+  const r = await fetch('/api/gdrive/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ developer_key: key }),
+  });
+  if (r.ok) {
+    showMsg(key ? 'Picker API key saved.' : 'Picker API key cleared.', 'ok');
+    $('devKeyInput').value = '';
+    refreshStatus();
+  }
+};
+
+const qs = new URLSearchParams(location.search);
+if (qs.get('connected') === '1') showMsg('Google Drive connected! Tap "Pick Docs / Sheets / Files" to grant Hermes access to files.', 'ok');
+if (qs.get('error')) showMsg('Auth error: ' + qs.get('error'), 'err');
+refreshStatus();
+</script>
+</body>
+</html>
