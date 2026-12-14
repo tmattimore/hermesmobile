@@ -366,7 +366,12 @@ function renderMarkdown(raw) {
       out.push(`<li>${formatInline(line.replace(/^[-*]\s+/, ''))}</li>`);
     } else if (/^\d+\.\s+(.+)/.test(line)) {
       if (inUl) { out.push('</ul>'); inUl = false; }
-      if (!inOl) { out.push('<ol>'); inOl = true; }
+      if (!inOl) {
+        // Keep the author's numbering: items split by blank lines ("1.", blank, "2.") must not all restart at 1.
+        const n = parseInt(line, 10);
+        out.push(n > 1 ? `<ol start="${n}">` : '<ol>');
+        inOl = true;
+      }
       out.push(`<li>${formatInline(line.replace(/^\d+\.\s+/, ''))}</li>`);
     } else if (line.trim() === '') {
       closeLists();
@@ -3256,12 +3261,127 @@ async function inboxMark(ids, flags) {
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
 }
 
-// Render a message body: markdown for prose, real checkboxes for task lines.
+// ── Reply prompts → tap targets ──
+// Cron messages end with asks like `Reply "more on 2, 5" for threads`, `say "fix the links"`,
+// `say the word and I'll repoint them`, `Reply here to add, drop, reword, or check items`.
+// Returns null, or { pick: { numbers, prefix } } (multi-select item numbers),
+// or { buttons: [{ label, text, fill }] } (fill = put text in the reply box instead of sending).
+// Only asks aimed at Hermes count: "reply yes to Dennis" / "reply to Thibaut" are about other people.
+function inboxReplyActions(line, body) {
+  const plain = String(line).replace(/<!--[\s\S]*?-->/g, '').replace(/[*_`]/g, '').trim();
+  if (!plain || plain.length > 400) return null;
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const clip = (s, n = 34) => (s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s);
+
+  // Text right after a match that hands the reply to a person ("… to Dennis") → not for Hermes.
+  const toPerson = (m) => /^[^.;:!?]*?\bto\s+[A-Z]/.test(plain.slice(m.index + m[0].length));
+
+  // 1) Reply "more on 2, 5" … / Reply 2 for more → choose item numbers
+  const num = plain.match(/\breply\s+(?:with\s+)?["“']?([a-z][a-z ]*?)?\s*\d{1,2}(?:\s*(?:,|and|&|or)\s*\d{1,2})*["”']?(?=\s|[.,;:!?]|$)/i);
+  if (num && !toPerson(num)) {
+    const numbers = [...new Set([...String(body).matchAll(/^\s*(\d{1,2})[.)]\s+\S/gm)].map((x) => Number(x[1])))]
+      .filter((n) => n > 0)
+      .sort((a, b) => a - b);
+    if (numbers.length) return { pick: { numbers, prefix: (num[1] || '').trim().toLowerCase() } };
+  }
+
+  const buttons = [];
+  const add = (label, text, fill = false) => {
+    if (!buttons.some((b) => b.text === text)) buttons.push({ label: clip(label), text, fill });
+  };
+
+  // 2) Quoted phrases after reply/say/respond/type: say "fix the links", reply "yes" or "no"
+  const quoted = plain.match(/\b(?:reply|say|respond|type|text)\b(?:\s+(?:with|back))?\s+((?:["“][^"”]{1,60}["”](?:\s*(?:,|or|\/)\s*)?)+)/i);
+  if (quoted && !toPerson(quoted)) {
+    for (const q of quoted[1].matchAll(/["“]([^"”]{1,60})["”]/g)) add(cap(q[1].trim()), q[1].trim());
+  }
+
+  // 3) Bare yes/no: "reply yes or no", "reply Y/N" (not "reply yes to Dennis")
+  const yn = plain.match(/\breply\s+(yes|no|y|n)\b(?:\s*(?:\/|or)\s*(yes|no|y|n)\b)?/i);
+  if (yn && !toPerson(yn)) {
+    for (const w of [yn[1], yn[2]].filter(Boolean)) {
+      const yes = /^y/i.test(w);
+      add(yes ? 'Yes' : 'No', yes ? 'Yes' : 'No');
+    }
+  }
+
+  // 4) "say the word (and I'll X)" → one-tap yes
+  const word = plain.match(/\bsay the word\b(?:\s*(?:,|—|-)?\s*and\s+I(?:['’]ll| will)\s+([^.;!?—,()]+))?/i);
+  if (word) {
+    const act = (word[1] || '').trim();
+    add(act ? `Yes — ${act}` : 'Yes, do it', act ? `Yes, go ahead and ${act}.` : `Yes, go ahead: ${plain}`);
+  }
+
+  // 5) "Reply here to add, drop, reword, or check items" → verbs that prefill the reply box
+  const here = plain.match(/\breply\s+here\s+to\s+([a-z ,/]+?)(?:\s+(?:items?|them|it|this))?(?=[.;:!?]|$)/i);
+  if (here) {
+    const verbs = here[1].split(/\s*(?:,|\/|\bor\b|\band\b)\s*/).map((v) => v.trim()).filter((v) => /^[a-z]{2,12}$/i.test(v));
+    for (const v of verbs) add(cap(v), `${cap(v)}: `, true);
+  }
+
+  return buttons.length ? { buttons } : null;
+}
+
+function inboxActionsEl(actions) {
+  const bar = document.createElement('div');
+  bar.className = 'inbox-actions';
+  if (actions.pick) {
+    const { numbers, prefix } = actions.pick;
+    const chosen = new Set();
+    const go = document.createElement('button');
+    go.className = 'inbox-act primary go';
+    go.disabled = true;
+    const label = () => {
+      const list = [...chosen].sort((a, b) => a - b).join(', ');
+      return prefix ? `${prefix} ${list}` : list;
+    };
+    const sync = () => {
+      go.disabled = chosen.size === 0;
+      go.textContent = chosen.size ? `Send “${label()}”` : (prefix ? `Pick items for “${prefix}”` : 'Pick items');
+    };
+    for (const n of numbers) {
+      const b = document.createElement('button');
+      b.className = 'inbox-act chip';
+      b.textContent = String(n);
+      b.setAttribute('aria-pressed', 'false');
+      b.addEventListener('click', () => {
+        if (chosen.has(n)) chosen.delete(n); else chosen.add(n);
+        b.classList.toggle('on', chosen.has(n));
+        b.setAttribute('aria-pressed', String(chosen.has(n)));
+        sync();
+      });
+      bar.appendChild(b);
+    }
+    go.addEventListener('click', () => { if (chosen.size) sendInboxReply(label()); });
+    sync();
+    bar.appendChild(go);
+    return bar;
+  }
+  for (const a of actions.buttons) {
+    const b = document.createElement('button');
+    b.className = 'inbox-act' + (a.fill ? '' : ' primary');
+    b.textContent = a.fill ? `${a.label}…` : a.label;
+    b.title = a.fill ? `Start a reply: ${a.text}` : `Send “${a.text}”`;
+    b.addEventListener('click', () => {
+      if (!a.fill) { sendInboxReply(a.text); return; }
+      const ta = $('inbox-reply-input');
+      ta.value = a.text;
+      autoResizeInboxReply();
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    });
+    bar.appendChild(b);
+  }
+  return bar;
+}
+
+// Render a message body: markdown for prose, real checkboxes for task lines, reply prompts as buttons.
 function inboxBodyEl(item) {
   const wrap = document.createElement('div');
   wrap.className = 'inbox-body md';
   const taskByLine = new Map(item.tasks.map((t) => [t.line, t]));
-  const lines = item.body.split('\n');
+  // Machine-only lines (e.g. `<!-- xsignal-map: … -->`) stay in item.body for replies but aren't shown.
+  const lines = item.body.split('\n').map((l) => l.replace(/<!--[\s\S]*?-->/g, ''));
   let buf = [];
   const flush = () => {
     if (!buf.length) return;
@@ -3272,7 +3392,15 @@ function inboxBodyEl(item) {
   };
   lines.forEach((line, i) => {
     const task = taskByLine.get(i);
-    if (!task) { buf.push(line); return; }
+    if (!task) {
+      buf.push(line);
+      const actions = inboxReplyActions(line, item.body);
+      if (actions) {
+        flush();
+        wrap.appendChild(inboxActionsEl(actions));
+      }
+      return;
+    }
     flush();
     const text = line
       .replace(/^\s*(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '')
@@ -3486,8 +3614,8 @@ function openInboxDetail(item) {
   updateInboxCardProgress(item);
   syncInboxDoneButton(item);
   $('inbox-reply-input').value = '';
-  autoResizeInboxReply();
   $('inbox-detail').classList.remove('hidden');
+  autoResizeInboxReply(); // measure after the page is visible, or scrollHeight is 0
   if (!item.read && !item.done) {
     item.read = true;
     const card = document.querySelector(`.inbox-card[data-id="${CSS.escape(item.id)}"]`);
@@ -3543,11 +3671,14 @@ function autoResizeInboxReply() {
 
 // Reply = a new Hermes chat seeded with this message as context. The bubble shows just your reply;
 // the agent gets the full message plus where it came from (cron job + saved run output).
-async function sendInboxReply() {
+// `override` = text from a reply-prompt button (sent as-is; the typed draft is left alone).
+async function sendInboxReply(override) {
   const item = inbox.detailItem;
   const ta = $('inbox-reply-input');
-  const reply = ta.value.trim();
-  if (!item || !reply || $('btn-inbox-reply-send').disabled) return;
+  const fromButton = typeof override === 'string';
+  const reply = (fromButton ? override : ta.value).trim();
+  if (!item || !reply || inbox.sending) return;
+  inbox.sending = true;
   $('btn-inbox-reply-send').disabled = true;
   const when = new Date(item.ts).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   const [jobId, stamp] = item.id.split('/');
@@ -3561,19 +3692,25 @@ async function sendInboxReply() {
     '',
     reply,
   ].join('\n');
+  const draft = ta.value;
   ta.value = '';
   autoResizeInboxReply();
   closeOverlays();
   startNewChat();
-  const ok = await sendPrompt(prompt, [], null, { display: `↩ ${item.job_name} · ${when}\n${reply}` });
+  let ok = false;
+  try {
+    ok = await sendPrompt(prompt, [], null, { display: `↩ ${item.job_name} · ${when}\n${reply}` });
+  } finally {
+    inbox.sending = false;
+  }
   if (!ok) {
-    showToast('Couldn’t send — your reply is back in the box', 3000);
+    showToast(fromButton ? 'Couldn’t send — try again' : 'Couldn’t send — your reply is back in the box', 3000);
     // closeOverlays() above cleared the detail page; reopen it with the draft restored,
     // unless the user has already moved on to another message.
     if (inbox.detailId == null) {
       openInbox();
       openInboxDetail(item);
-      ta.value = reply;
+      ta.value = fromButton ? draft : reply;
       autoResizeInboxReply();
     }
   }

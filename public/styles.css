@@ -1011,10 +1011,25 @@ a.inbox-task-src.obsidian-link { border-bottom: 1px solid var(--border); color: 
 .inbox-foot-btn:disabled { opacity: 0.55; }
 .inbox-reply textarea {
   flex: 1; min-width: 0; resize: none; border: none; outline: none; background: transparent;
-  color: var(--text); font: 16px/1.35 var(--font-sans); padding: 7px 6px; max-height: 120px;
+  color: var(--text); font: 16px/1.35 var(--font-sans); padding: 7px 6px; min-height: 36px; max-height: 120px;
   touch-action: pan-y;
 }
-.inbox-body { margin-top: 8px; font-size: 15px; line-height: 1.55; color: var(--text); }
+.inbox-body { margin-top: 8px; font-size: 15px; line-height: 1.55; color: var(--text); overflow-wrap: anywhere; }
+.inbox-detail-scroll { overflow-x: hidden; }
+/* Reply prompts turned into buttons */
+.inbox-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.inbox-act.go { flex-basis: 100%; }
+.inbox-act {
+  min-height: 34px; padding: 0 12px; border-radius: 17px;
+  border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text);
+  font: 600 13.5px var(--font-sans); cursor: pointer; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.inbox-act.primary { background: var(--accent, #d9775f); border-color: var(--accent, #d9775f); color: #fff; }
+.inbox-act.primary:disabled { background: var(--bg-subtle); border-color: var(--border); color: var(--text-muted); }
+.inbox-act.chip { min-width: 34px; padding: 0 10px; }
+.inbox-act.chip.on { background: var(--text); border-color: var(--text); color: var(--bg); }
+.inbox-act:active:not(:disabled) { transform: scale(0.97); }
 .inbox-body p { margin: 6px 0; }
 .inbox-task {
   display: flex; align-items: flex-start; gap: 10px;

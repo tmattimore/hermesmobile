@@ -88,5 +88,14 @@ check(
   pipeInCodeHtml,
 );
 
+const olHtml = renderMarkdown('1. **One.** a\n\n2. **Two.** b\n3. three\n\n10. **Ten.** c').replace(/\n/g, '');
+check(
+  'numbered items split by blank lines keep their numbers',
+  olHtml.includes('<ol><li><strong>One.</strong> a</li></ol>') &&
+    olHtml.includes('<ol start="2"><li><strong>Two.</strong> b</li><li>three</li></ol>') &&
+    olHtml.includes('<ol start="10"><li><strong>Ten.</strong> c</li></ol>'),
+  olHtml,
+);
+
 console.log(fail ? `${fail} failed` : 'all passed');
 process.exit(fail ? 1 : 0);
