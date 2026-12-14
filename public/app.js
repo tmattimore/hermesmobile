@@ -509,6 +509,7 @@ function connectWS() {
       await Promise.all([loadStars(), loadSeen(), loadProjects(), loadSessions(), loadModelOptions(false, true)]);
       renderSessionList();
       renderProjectLists();
+      refreshChatStatus({ silent: true });
       // Re-attach runtime session if we were viewing a stored session before disconnect.
       // The turn kept running on the host while we were away — repaint and follow it live.
       if (state.activeStoredId) {
@@ -955,16 +956,17 @@ async function selectProject(proj, closeDrawer) {
 }
 
 async function loadSessions() {
-  // REST listing carries cwd + last_active (needed for folders and unread dots); RPC is the fallback.
+  // REST listing carries cwd + last_active (needed for folders, unread dots, and Chat Status); RPC is the fallback.
+  // Hermes API caps `limit` at 100 (limit=150 returns 422).
   try {
-    const r = await fetch('/api/sessions?limit=150');
+    const r = await fetch('/api/sessions?limit=100');
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
     // Cron + one-shot runs are machine traffic, not chats (RPC session.list hid them too).
     const HIDDEN_SOURCES = new Set(['cron', 'oneshot']);
     state.sessions = (d.sessions || [])
       .filter((s) => !s.hidden && !s.archived && (!HIDDEN_SOURCES.has(s.source) || isStarred(s.id)))
-      .slice(0, 150);
+      .slice(0, 100);
   } catch {
     const res = await rpc('session.list', { limit: 35 });
     state.sessions = res.sessions || [];
@@ -2885,11 +2887,311 @@ function closeOverlays() {
   $('model-sheet').classList.add('hidden');
   $('mcp-sheet').classList.add('hidden');
   $('feedback-sheet').classList.add('hidden');
+  $('status-sheet').classList.add('hidden');
+  stopStatusPoll();
+  if (location.pathname === '/status') {
+    try { history.replaceState(null, '', '/'); } catch {}
+  }
   $('inbox-sheet').classList.add('hidden');
   $('inbox-detail').classList.add('hidden');
   $('inbox-reply-input').blur();
   inbox.detailId = null;
   inbox.detailItem = null;
+}
+
+// ── Chat Status board (/status) ───────────────────────────────────────
+const chatStatus = {
+  filter: 'all', // all | active | waiting | done
+  query: '',
+  showAllDone: false,
+  activeMap: new Map(), // storedId / session_key -> live item from session.active_list
+  updatedAt: 0,
+  pollTimer: null,
+  loading: false,
+};
+
+const STATUS_TAG_PALETTE = [
+  { bg: 'rgba(59, 130, 246, 0.14)', fg: '#2563EB' },
+  { bg: 'rgba(16, 185, 129, 0.14)', fg: '#059669' },
+  { bg: 'rgba(245, 158, 11, 0.16)', fg: '#B45309' },
+  { bg: 'rgba(139, 92, 246, 0.14)', fg: '#7C3AED' },
+  { bg: 'rgba(236, 72, 153, 0.14)', fg: '#BE185D' },
+  { bg: 'rgba(20, 184, 166, 0.15)', fg: '#0F766E' },
+  { bg: 'rgba(234, 88, 12, 0.14)', fg: '#C2410C' },
+  { bg: 'rgba(99, 102, 241, 0.14)', fg: '#4338CA' },
+];
+
+function projectTagStyle(name) {
+  const s = String(name || 'General');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const c = STATUS_TAG_PALETTE[Math.abs(h) % STATUS_TAG_PALETTE.length];
+  return `background:${c.bg};color:${c.fg}`;
+}
+
+function compactAge(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '';
+  const ms = n > 1e12 ? n : n * 1000;
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+  if (diffMin < 1) return 'now';
+  if (diffMin < 60) return `${diffMin}m`;
+  const h = Math.floor(diffMin / 60);
+  if (h < 24) return `${h}h`;
+  const d = Math.floor(h / 24);
+  if (d < 14) return `${d}d`;
+  return `${Math.floor(d / 7)}w`;
+}
+
+function fallbackProjectName(s) {
+  const cwd = String(s?.cwd || '').replace(/\/+$/, '');
+  if (!cwd) return 'General';
+  const parts = cwd.split('/').filter(Boolean);
+  return parts[parts.length - 1] || 'General';
+}
+
+function isStatusOpen() {
+  const el = $('status-sheet');
+  return Boolean(el && !el.classList.contains('hidden'));
+}
+
+function stopStatusPoll() {
+  if (chatStatus.pollTimer) {
+    clearInterval(chatStatus.pollTimer);
+    chatStatus.pollTimer = null;
+  }
+}
+
+function startStatusPoll() {
+  stopStatusPoll();
+  chatStatus.pollTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && isStatusOpen() && state.connected) {
+      refreshChatStatus({ silent: true });
+    }
+  }, 5000);
+}
+
+function updateStatusBadge(waitingCount, workingCount) {
+  const btn = $('btn-status');
+  if (!btn) return;
+  const n = waitingCount + workingCount;
+  let badge = btn.querySelector('.menu-badge');
+  if (n > 0) {
+    if (!badge) { badge = document.createElement('span'); badge.className = 'menu-badge'; btn.appendChild(badge); }
+    badge.textContent = n > 9 ? '9+' : String(n);
+    badge.style.background = waitingCount > 0 ? 'var(--warn)' : '';
+  } else if (badge) {
+    badge.remove();
+  }
+}
+
+async function refreshChatStatus({ silent = false } = {}) {
+  if (chatStatus.loading) return;
+  chatStatus.loading = true;
+  try {
+    const [activeRes] = await Promise.all([
+      state.connected ? rpc('session.active_list', {}).catch(() => ({ sessions: [] })) : Promise.resolve({ sessions: [] }),
+      silent ? loadSessions().catch(() => {}) : Promise.all([
+        state.projects.length ? Promise.resolve() : (state.connected ? loadProjects().catch(() => {}) : Promise.resolve()),
+        loadSessions().catch(() => {}),
+      ]),
+    ]);
+    const map = new Map();
+    for (const item of (activeRes?.sessions || [])) {
+      if (item.session_key) map.set(item.session_key, item);
+      if (item.id) map.set(item.id, item);
+    }
+    chatStatus.activeMap = map;
+    chatStatus.updatedAt = Date.now();
+    renderChatStatus();
+  } finally {
+    chatStatus.loading = false;
+  }
+}
+
+function computeStatusRows() {
+  const byId = new Map(state.projects.map((p) => [p.id, p]));
+  const seen = new Set();
+  const rows = [];
+
+  const addRow = (s, live) => {
+    const id = s?.id || live?.session_key || live?.id;
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+
+    const proj = (s?.project_id && byId.get(s.project_id)) || (s ? projectForSession(s) : null);
+    const projectName = proj?.name || fallbackProjectName(s);
+
+    const liveStatus = live?.status || (isSessionRunning(id) ? 'working' : null);
+    const hasPendingReq = state.serverRequests.some((r) => {
+      const sid = r.params?.session_id;
+      if (!sid) return false;
+      if (sid === state.activeSessionId && id === state.activeStoredId) return true;
+      const bg = state.bgSessions.get(sid);
+      return bg && bg.storedId === id;
+    });
+
+    let bucket = 'done';
+    if (liveStatus === 'waiting' || hasPendingReq) bucket = 'waiting';
+    else if (liveStatus === 'working' || liveStatus === 'starting') bucket = 'working';
+    else if (s?.is_active && s?.last_activity_description) bucket = 'working';
+
+    const title = String(s?.title || live?.title || s?.preview || live?.preview || id).trim() || id;
+    const lastActive = Math.max(
+      Number(s?.last_active || s?.started_at || 0),
+      Number(live?.last_active || live?.started_at || 0),
+    );
+    const sub = bucket === 'waiting'
+      ? 'Waiting for your input'
+      : bucket === 'working'
+        ? (s?.last_activity_description || live?.preview || 'Working…')
+        : '';
+
+    rows.push({ id, title, projectName, bucket, liveStatus, lastActive, sub });
+  };
+
+  for (const s of state.sessions) {
+    const live = chatStatus.activeMap.get(s.id) || chatStatus.activeMap.get(s.session_key) || null;
+    addRow(s, live);
+  }
+  for (const live of chatStatus.activeMap.values()) {
+    const key = live.session_key || live.id;
+    if (!seen.has(key)) addRow(null, live);
+  }
+
+  const byRecent = (a, b) => b.lastActive - a.lastActive;
+  const allWaiting = rows.filter((r) => r.bucket === 'waiting').sort(byRecent);
+  const allWorking = rows.filter((r) => r.bucket === 'working').sort(byRecent);
+  const allDone = rows.filter((r) => r.bucket === 'done').sort(byRecent);
+  updateStatusBadge(allWaiting.length, allWorking.length);
+
+  const q = chatStatus.query.trim().toLowerCase();
+  const match = (r) => !q || r.title.toLowerCase().includes(q) || r.projectName.toLowerCase().includes(q) || r.sub.toLowerCase().includes(q);
+  return {
+    waiting: allWaiting.filter(match),
+    working: allWorking.filter(match),
+    done: allDone.filter(match),
+  };
+}
+
+function renderChatStatus() {
+  const { waiting, working, done } = computeStatusRows();
+  if (!isStatusOpen()) return;
+
+  const upd = $('status-updated');
+  if (upd && chatStatus.updatedAt) {
+    const d = new Date(chatStatus.updatedAt);
+    upd.textContent = `updated ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  const counts = {
+    all: waiting.length + working.length + done.length,
+    active: waiting.length + working.length,
+    waiting: waiting.length,
+    done: done.length,
+  };
+  document.querySelectorAll('#status-tabs .status-chip').forEach((btn) => {
+    const f = btn.dataset.filter;
+    const isSel = f === chatStatus.filter;
+    btn.classList.toggle('active', isSel);
+    btn.setAttribute('aria-selected', String(isSel));
+    const labels = { all: 'All', active: 'Active', waiting: 'Waiting', done: 'Done' };
+    btn.textContent = `${labels[f]} ${counts[f]}`;
+  });
+
+  const body = $('status-body');
+  if (!body) return;
+  body.innerHTML = '';
+
+  const renderSection = (title, kind, items, emptyMsg) => {
+    if (items.length === 0 && !emptyMsg) return;
+    const sec = document.createElement('div');
+    sec.className = 'status-section';
+    const head = document.createElement('div');
+    head.className = `status-section-head ${kind}`;
+    head.innerHTML = `<span>${escapeHtml(title)}</span><span class="status-count">${items.length}</span>`;
+    sec.appendChild(head);
+
+    if (items.length === 0) {
+      const em = document.createElement('div');
+      em.className = 'status-empty';
+      em.textContent = emptyMsg;
+      sec.appendChild(em);
+      body.appendChild(sec);
+      return;
+    }
+
+    const list = document.createElement('div');
+    list.className = 'status-list';
+    for (const r of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'status-row' + (state.activeStoredId === r.id ? ' active-chat' : '');
+      const pillLabel = r.bucket === 'waiting'
+        ? 'Waiting'
+        : r.bucket === 'working'
+          ? (r.liveStatus === 'starting' ? 'Starting' : 'Working')
+          : 'Done';
+      const age = compactAge(r.lastActive);
+      btn.innerHTML = `
+        <span class="status-proj" style="${projectTagStyle(r.projectName)}" title="${escapeHtml(r.projectName)}">${escapeHtml(r.projectName)}</span>
+        <div class="status-main">
+          <div class="status-title">${escapeHtml(r.title)}</div>
+          ${r.sub ? `<div class="status-sub">${escapeHtml(r.sub)}</div>` : ''}
+        </div>
+        <div class="status-right">
+          <span class="status-pill ${r.bucket}"><span class="status-pill-dot"></span>${pillLabel}</span>
+          ${age ? `<span class="status-age">${escapeHtml(age)}</span>` : ''}
+        </div>`;
+      btn.addEventListener('click', () => {
+        closeOverlays();
+        resumeSession(r.id);
+      });
+      list.appendChild(btn);
+    }
+    sec.appendChild(list);
+    body.appendChild(sec);
+  };
+
+  const f = chatStatus.filter;
+  if (counts.all === 0) {
+    body.innerHTML = `<div class="status-empty">${chatStatus.query ? 'No matching chats.' : 'No sessions yet.'}</div>`;
+    return;
+  }
+
+  if (f === 'all' || f === 'active' || f === 'waiting') {
+    renderSection('Waiting for input', 'waiting', waiting, f === 'waiting' ? 'Nothing waiting on you.' : '');
+  }
+  if (f === 'all' || f === 'active') {
+    renderSection('Working on now', 'working', working, f === 'active' && waiting.length === 0 ? 'No active runs.' : '');
+  }
+  if (f === 'all' || f === 'done') {
+    const DONE_CAP = 40;
+    const shown = chatStatus.showAllDone ? done : done.slice(0, DONE_CAP);
+    renderSection('Done', 'done', shown, f === 'done' ? 'No completed chats.' : '');
+    if (done.length > DONE_CAP && !chatStatus.showAllDone) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'status-more-btn';
+      more.textContent = `Show all ${done.length} done chats`;
+      more.onclick = () => { chatStatus.showAllDone = true; renderChatStatus(); };
+      body.appendChild(more);
+    }
+  }
+}
+
+function openChatStatus({ pushUrl = true } = {}) {
+  closeOverlays();
+  $('status-sheet').classList.remove('hidden');
+  if (pushUrl && location.pathname !== '/status') {
+    try { history.replaceState(null, '', '/status'); } catch {}
+  }
+  renderChatStatus();
+  refreshChatStatus();
+  startStatusPoll();
 }
 
 // ── Inbox: Signal deliveries with live daily-note checkboxes ──────────
@@ -3439,6 +3741,20 @@ function initUI() {
 
   $('btn-new-chat').onclick = startNewChat;
 
+  $('btn-status').onclick = () => openChatStatus();
+  $('btn-status-close').onclick = closeOverlays;
+  $('btn-status-refresh').onclick = () => refreshChatStatus();
+  $('status-search').addEventListener('input', (e) => {
+    chatStatus.query = e.target.value || '';
+    renderChatStatus();
+  });
+  document.querySelectorAll('#status-tabs .status-chip').forEach((btn) => {
+    btn.onclick = () => {
+      chatStatus.filter = btn.dataset.filter || 'all';
+      renderChatStatus();
+    };
+  });
+
   $('btn-inbox').onclick = openInbox;
   fetch('/api/mobile/vault').then((r) => (r.ok ? r.json() : null)).then((d) => setObsidianVault(d?.name)).catch(() => {});
   $('inbox-tab-inbox').onclick = () => setInboxView('inbox');
@@ -3461,6 +3777,7 @@ function initUI() {
     if (e.key !== 'Escape') return;
     if (!$('inbox-detail').classList.contains('hidden')) closeInboxDetail();
     else if (!$('inbox-sheet').classList.contains('hidden')) closeOverlays();
+    else if (!$('status-sheet').classList.contains('hidden')) closeOverlays();
   });
   loadInbox('inbox');
   // Keep the badge fresh: poll every 2 min while visible, and on return to the app.
@@ -3603,4 +3920,5 @@ function initUI() {
 }
 
 initUI();
+if (location.pathname === '/status') openChatStatus({ pushUrl: false });
 connectWS();

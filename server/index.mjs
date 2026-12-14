@@ -582,6 +582,24 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (urlPath === '/status' && req.method === 'GET') {
+    const filePath = path.join(PUBLIC_DIR, 'index.html');
+    fs.readFile(filePath, (err, buf) => {
+      if (err) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache, must-revalidate',
+        ...SECURITY_HEADERS,
+      });
+      res.end(buf);
+    });
+    return;
+  }
+
   if (urlPath === '/drive-picker' && req.method === 'GET') {
     const filePath = path.join(PUBLIC_DIR, 'drive-picker.html');
     fs.readFile(filePath, (err, buf) => {
