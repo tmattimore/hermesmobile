@@ -515,6 +515,7 @@ function connectWS() {
       renderSessionList();
       renderProjectLists();
       refreshChatStatus({ silent: true });
+      loadInbox(inbox.view, { fromPoll: true });
       // Re-attach runtime session if we were viewing a stored session before disconnect.
       // The turn kept running on the host while we were away — repaint and follow it live.
       if (state.activeStoredId) {
@@ -3199,8 +3200,42 @@ function openChatStatus({ pushUrl = true } = {}) {
   startStatusPoll();
 }
 
-// ── Inbox: Signal deliveries with live daily-note checkboxes ──────────
-const inbox = { view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null, reqSeq: 0, detailId: null, detailItem: null };
+// ── Inbox: Signal & native Inbox deliveries with live daily-note checkboxes ──
+const inbox = {
+  view: 'inbox', items: [], unread: 0, loading: false, pollTimer: null,
+  reqSeq: 0, detailId: null, detailItem: null, nativeByItem: new Map(),
+};
+const NATIVE_INBOX_MATCH_MS = 5 * 60 * 1000;
+
+// Match gateway inbox.list rows to local cron-output items by job_id + closest timestamp (<= 5 min).
+function matchNativeInboxItems(items, nativeItems) {
+  const matched = new Map();
+  if (!Array.isArray(items) || !Array.isArray(nativeItems) || !items.length || !nativeItems.length) return matched;
+  const byJob = new Map();
+  for (const n of nativeItems) {
+    if (!n?.job_id || !n?.session_id) continue;
+    if (!byJob.has(n.job_id)) byJob.set(n.job_id, []);
+    byJob.get(n.job_id).push(n);
+  }
+  const pairs = [];
+  for (const item of items) {
+    const cands = byJob.get(item.job_id);
+    if (!cands) continue;
+    for (const n of cands) {
+      const deliveredMs = Number(n.delivered_at || 0) * 1000;
+      const diff = Math.abs(Number(item.ts || 0) - deliveredMs);
+      if (diff <= NATIVE_INBOX_MATCH_MS) pairs.push({ itemId: item.id, native: n, diff });
+    }
+  }
+  pairs.sort((a, b) => a.diff - b.diff);
+  const usedSessions = new Set();
+  for (const p of pairs) {
+    if (matched.has(p.itemId) || usedSessions.has(p.native.session_id)) continue;
+    matched.set(p.itemId, p.native);
+    usedSessions.add(p.native.session_id);
+  }
+  return matched;
+}
 
 function inboxTimeLabel(ts) {
   const d = new Date(ts);
@@ -3227,13 +3262,44 @@ async function loadInbox(view = inbox.view, { fromPoll = false } = {}) {
   const seq = ++inbox.reqSeq;
   inbox.loading = true;
   try {
-    const r = await fetch(`/api/mobile/inbox?view=${view}`, { cache: 'no-store' });
+    const nativePromise = (state.ws && state.ws.readyState === WebSocket.OPEN)
+      ? rpc('inbox.list', { limit: 200 }).catch(() => null)
+      : Promise.resolve(null);
+    const [r, nativeRes] = await Promise.all([
+      fetch(`/api/mobile/inbox?view=${view}`, { cache: 'no-store' }),
+      nativePromise,
+    ]);
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
     if (seq !== inbox.reqSeq || view !== inbox.view) return;
     if (d.items?.[0]?.vault) setObsidianVault(d.items[0].vault);
-    inbox.items = d.items || [];
-    updateInboxBadge(d.unread || 0);
+    const items = d.items || [];
+    let unread = d.unread || 0;
+    if (Array.isArray(nativeRes?.items)) {
+      const matched = matchNativeInboxItems(items, nativeRes.items);
+      const syncedReadIds = [];
+      for (const item of items) {
+        const n = matched.get(item.id);
+        if (!n) continue;
+        inbox.nativeByItem.set(item.id, n);
+        item.native_session_id = n.session_id;
+        // If read on Desktop or official Hermes Mobile, mirror read state here.
+        if (n.unread === false && !item.read) {
+          item.read = true;
+          if (!item.done) unread = Math.max(0, unread - 1);
+          syncedReadIds.push(item.id);
+        }
+      }
+      if (syncedReadIds.length) {
+        fetch('/api/mobile/inbox/mark', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: syncedReadIds, read: true }),
+        }).catch(() => {});
+      }
+    }
+    inbox.items = items;
+    updateInboxBadge(unread);
     if (inbox.detailId) {
       const fresh = inbox.items.find((x) => x.id === inbox.detailId);
       if (fresh) {
@@ -3259,6 +3325,15 @@ async function inboxMark(ids, flags) {
     body: JSON.stringify({ ids, ...flags }),
   });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  // Mirror read state to gateway native Inbox (Desktop & official Hermes Mobile).
+  if (typeof flags.read === 'boolean' && state.ws && state.ws.readyState === WebSocket.OPEN) {
+    for (const id of ids) {
+      const n = inbox.nativeByItem.get(id);
+      if (n?.session_id) {
+        rpc('inbox.read', { session_id: n.session_id, read: flags.read }).catch(() => {});
+      }
+    }
+  }
 }
 
 // ── Reply prompts → tap targets ──

@@ -59,13 +59,23 @@ function addDays(iso, n) {
   return localDate(d);
 }
 
+export function isInboxJob(j) {
+  if (!j?.id) return false;
+  const deliver = JSON.stringify(j.deliver ?? '').toLowerCase();
+  const originPlat = String(j.origin?.platform ?? '').toLowerCase();
+  return (
+    deliver.includes('signal') ||
+    /\binbox\b/.test(deliver) ||
+    (deliver.includes('origin') && originPlat === 'signal')
+  );
+}
+
 function signalJobs() {
   const raw = readCached(path.join(CRON_DIR, 'jobs.json'), (t) => JSON.parse(t));
   const list = Array.isArray(raw) ? raw : raw?.jobs || [];
   const out = new Map();
   for (const j of list) {
-    if (!j?.id) continue;
-    if (!JSON.stringify(j.deliver ?? '').toLowerCase().includes('signal')) continue;
+    if (!isInboxJob(j)) continue;
     out.set(j.id, { name: j.name || j.id });
   }
   return out;

@@ -150,6 +150,9 @@ async function live() {
     const pl = await rpc('projects.list', {});
     Array.isArray(pl?.projects) ? ok('projects.list → projects[]') : bad(`projects.list shape: ${JSON.stringify(pl).slice(0, 120)}`);
 
+    const ib = await rpc('inbox.list', { limit: 10 });
+    Array.isArray(ib?.items) ? ok('inbox.list → items[]') : bad(`inbox.list shape: ${JSON.stringify(ib).slice(0, 120)}`);
+
     // Lazy session in the scratch workspace; never prompted, so nothing lands in history.
     const cr = await rpc('session.create', { source: 'gui' });
     sid = cr?.session_id;
